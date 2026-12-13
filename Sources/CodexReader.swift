@@ -17,10 +17,14 @@ enum CloudPolicy {
   }
 
   static func parse(_ data: Data) -> Int? {
+    labels(data)?.count
+  }
+
+  static func labels(_ data: Data) -> [String]? {
     // The CLI paints many loading frames. Only the overview can contain cloud rows.
     guard let marker = data.range(of: Data("☁".utf8)) else { return nil }
     let start = max(data.startIndex, marker.lowerBound - 256)
-    return CloudRows.count(String(decoding: data[start...], as: UTF8.self))
+    return CloudRows.visible(String(decoding: data[start...], as: UTF8.self))
   }
 }
 
@@ -79,7 +83,7 @@ enum CloudPolicy {
           ?? [])
       let threads = try state.query(
         """
-        SELECT id,model,reasoning_effort,updated_at,EXISTS(
+        SELECT id,model,reasoning_effort,updated_at,created_at,EXISTS(
           SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id=t.id) OR source LIKE '%subagent%'
         FROM threads t WHERE archived=0 AND updated_at>=\(since)
         """)
@@ -113,8 +117,9 @@ enum CloudPolicy {
         agents.append(
           Agent(
             model: row[1], effort: row[2], action: items.first?[0] ?? "Thinking",
-            start: Int(t[1]) ?? now, updated: Int(row[3]) ?? now,
-            child: row[4] == "1", goal: activeGoals.contains(row[0])))
+            start: (Int(row[4]) ?? 0) > 0 ? Int(row[4])! : (Int(t[1]) ?? now),
+            updated: Int(row[3]) ?? now,
+            child: row[5] == "1", goal: activeGoals.contains(row[0])))
       }
       return agents
     }
@@ -123,27 +128,35 @@ enum CloudPolicy {
 
 #if os(macOS)
   import Darwin
+  import CryptoKit
 
   /// The bundled CLI supplies the signed-in Cloud overview. No credentials or transcripts are read.
   final class CloudReader {
     private let lock = NSLock()
     private var last = 0
     private var busy = false
-    private var current: Int?
+    private var current: [String]?
+    private var sampled = false
+    var pending: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return !sampled
+    }
     private let cli =
       "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 
-    func count(now: Int, wait: Bool, localActive: Bool) -> Int? {
+    func identifiers(now: Int, wait: Bool, localActive: Bool) -> [String]? {
       if wait { return sample() }
       lock.lock()
       defer { lock.unlock() }
-      let interval = CloudPolicy.interval(localActive: localActive, remote: current)
+      let interval = CloudPolicy.interval(localActive: localActive, remote: current?.count)
       if !busy && now - last >= interval {
         busy = true
         last = now
         DispatchQueue.global(qos: .utility).async { [self] in
           let result = sample()
           lock.lock()
+          sampled = true
           current = result
           busy = false
           lock.unlock()
@@ -152,7 +165,7 @@ enum CloudPolicy {
       return now - last > interval + 30 ? nil : current
     }
 
-    private func sample() -> Int? {
+    private func sample() -> [String]? {
       guard FileManager.default.isExecutableFile(atPath: cli) else { return nil }
       var master: Int32 = -1
       var slave: Int32 = -1
@@ -197,7 +210,12 @@ enum CloudPolicy {
         if n == 0 {
           guard parsedBytes != screen.count else { continue }
           parsedBytes = screen.count
-          if let result = CloudPolicy.parse(screen) { return result }
+          if let labels = CloudPolicy.labels(screen) {
+            return labels.map { label in
+              guard !label.isEmpty else { return "" }
+              return SHA256.hash(data: Data(label.utf8)).map { String(format: "%02x", $0) }.joined()
+            }
+          }
           continue
         }
         let length = Darwin.read(master, &bytes, bytes.count)

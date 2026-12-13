@@ -1,6 +1,6 @@
 # Codex Discord Presence
 
-A macOS menu-free background service for Discord Desktop. It shows a generic activity, a model and effort when known, a continuous session timer, and an optional lifetime token badge. Project names, file paths, prompts, arbitrary model aliases and commands stay off the card.
+A macOS menu-free background service for Discord Desktop. It shows a generic activity, a model and effort when known, a thread age timer, and an optional lifetime token badge. Project names, file paths, prompts, arbitrary model aliases and commands stay off the card.
 
 | Main artwork | 10B Silver | 100B Black | 1T Blue |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ The default Discord application ID is public. No Discord bot token, OAuth setup 
 
 - The default activity is Watching. Discord chooses the translated heading and the order relative to other cards. Refreshing cannot pin a card.
 - A single agent shows a category inferred from the latest item. Multiple agents show “Orchestrating N agents”. Local child threads count individually when active. Only the newest turn in each non-archived thread qualifies. A stale cutoff limits abandoned turns and may miss long silent jobs.
-- The timer starts with the earliest observed active turn and continues across handoffs. After work stops, “Awaiting input” stays visible while Codex Desktop is running, even if its window is closed. Quit the app to clear the card when no work is detected. Active CLI and cloud work can keep the card visible. A service starting without work stays hidden.
+- The timer shows the age of the oldest currently active thread, including pauses. It recalculates when the set of active threads changes and retains the last start while awaiting input. Local threads use their creation timestamp, falling back to turn start when unavailable. After work stops, “Awaiting input” stays visible while Codex Desktop is running, even if its window is closed. Quit the app to clear the card when no work is detected. Active CLI and cloud work can keep the card visible. A service starting without work stays hidden.
 - A badge appears at 10 billion tokens. Its tooltip is public to viewers who can see your activity. The lifetime estimate uses each indexed local thread once, including archived threads and cache hits already in total tokens. When the first cumulative event differs from its single-call amount, the initial cumulative value is excluded as potentially inherited. Missing history, copied events, resets and changing formats can affect accuracy. This estimate is independent of billing and official awards.
 - Local selection uses an ordered model preference, then actual effort, then recency. A model and its effort always come from the same thread. The priority list is a preference, not a benchmark. Unknown aliases are hidden.
 
@@ -49,9 +49,9 @@ launchctl kickstart -k "gui/$(id -u)/local.codex-discord-presence"
 
 ### Cloud support (experimental)
 
-Cloud defaults to off. Enabling it launches the signed-in CLI bundled with /Applications/ChatGPT.app once per minute during work, or every three minutes with no detected work, to read the visible English agent overview using `codex agents --cloud`. That command contacts OpenAI. Only cloud rows marked Working are added. The overview is processed in memory and only the number is retained. The CLI may maintain its own logs. No custom API key or credential parsing is used.
+Cloud defaults to off. Enabling it launches the signed-in CLI bundled with /Applications/ChatGPT.app once per minute during work, or every three minutes with no detected work, to read the visible English agent overview using `codex agents --cloud`. That command contacts OpenAI. Only cloud rows marked Working are added. The overview is processed in memory. A local cloud-starts.json file stores SHA-256 fingerprints of visible labels and timestamps. Titles and fingerprints are never sent to Discord. The CLI may maintain its own logs. No custom API key or credential parsing is used.
 
-The overview is sampled, not a complete cloud API. Hidden children, off-screen sessions, remote models, remote start times and cloud usage are unavailable. Only locally indexed usage counts toward the badge. A cloud-only card displays Codex Cloud. If the CLI changes its layout or cannot connect, the service continues with local counts. A probe can take up to 20 seconds. A new remote-only session can take up to three minutes plus probe time to appear after an idle period.
+The overview is sampled, not a complete cloud API. Hidden children, off-screen sessions, remote models, exact creation dates and cloud usage are unavailable in this overview. The daemon remembers the first active observation across restarts unless a known creation date is already cached. Renaming a thread or reusing its truncated label may reset or misattribute its timestamp. Ambiguous active rows use the observation time. Only locally indexed usage counts toward the badge. A cloud-only card displays Codex Cloud. If the CLI changes its layout or cannot connect, the service continues with local counts. A probe can take up to 20 seconds. A new remote-only session can take up to three minutes plus probe time to appear after an idle period.
 
 ## Diagnostics and removal
 
@@ -64,7 +64,7 @@ launchctl print "gui/$(id -u)/local.codex-discord-presence"
 ./uninstall.sh
 ```
 
-The status file records the last acknowledged activity, idle state or retry reason. The preview does not know the running service's timer or idle grace period. Uninstall removes the LaunchAgent and executable and retains configuration and local baseline cache. The cache contains thread IDs and numeric offsets. No project telemetry is collected.
+The status file records the last acknowledged activity, including the start time in Unix seconds when returned by Discord, idle state or retry reason. The preview does not know the running service's timer or idle grace period. Uninstall removes the LaunchAgent and executable and retains configuration and local baseline cache. The cache contains thread IDs and numeric offsets. No project telemetry is collected.
 
 ## Development
 

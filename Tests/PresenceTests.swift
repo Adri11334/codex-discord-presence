@@ -28,9 +28,39 @@ final class PresenceTests: XCTestCase {
     let settings = Settings(idleSeconds: 60)
     XCTAssertNil(t.update([], settings: settings, now: 21, total: 0))
     XCTAssertEqual(t.update([a], settings: settings, now: 22, total: 0)?.start, 20)
-    XCTAssertEqual(t.update([b], settings: settings, now: 28, total: 0)?.start, 20)
+    XCTAssertEqual(t.update([b], settings: settings, now: 28, total: 0)?.start, 15)
     XCTAssertEqual(t.update([], settings: settings, now: 29, total: 0)?.details, "Awaiting input")
     XCTAssertNil(t.update([], settings: settings, now: 89, total: 0))
+  }
+  func testLateCloudArrivalAndCompletion() {
+    var tracker = AgentTracker()
+    let settings = Settings(activityType: .playing)
+    let cloud = Agent(
+      model: "", effort: "", action: "Working in the cloud", start: 1_700_000_000,
+      updated: 1_700_144_000)
+    let local = Agent(
+      model: a.model, effort: a.effort, action: a.action, start: 1_700_140_000,
+      updated: 1_700_144_000)
+    let now = 1_700_144_100
+    XCTAssertEqual(
+      tracker.update([local], settings: settings, now: now, total: 0)?.start, local.start)
+    let card = tracker.update([local, cloud], settings: settings, now: now + 5, total: 0)
+    XCTAssertEqual(card?.start, cloud.start)
+    XCTAssertEqual(card?.type.code, 0)
+    XCTAssertEqual(
+      tracker.update([], settings: settings, now: now + 10, total: 0)?.start, cloud.start)
+    XCTAssertEqual(
+      tracker.update([local], settings: settings, now: now + 15, total: 0)?.start, local.start)
+  }
+  func testCloudRestartAndAmbiguity() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var first = try CloudStarts(path: url)
+    XCTAssertEqual(try first.resolve(["abc"], now: 100, save: true), [100])
+    defer { try! FileManager.default.removeItem(at: url) }
+    var restored = try CloudStarts(path: url)
+    XCTAssertEqual(try restored.resolve(["abc"], now: 200, save: false), [100])
+    XCTAssertEqual(try restored.resolve(["abc", "abc"], now: 200, save: false), [200, 200])
+    XCTAssertEqual(try restored.resolve(["abc"], now: 300, save: false), [100])
   }
   func testGoals() {
     var t = AgentTracker()
@@ -114,12 +144,12 @@ final class PresenceTests: XCTestCase {
       }
       let ids = (0..<5).map { _ in UUID().uuidString }
       let rows = ids.enumerated().map { n, id in
-        "('\(id)','gpt-6.3-astra','high',\(n == 2 ? 40 : 490),'cli',\(n == 4 ? 1 : 0))"
+        "('\(id)','gpt-6.3-astra','high',\(n == 2 ? 40 : 490),'cli',\(n == 4 ? 1 : 0),100)"
       }
       seed(
         "state_5.sqlite",
         """
-        CREATE TABLE threads(id,model,reasoning_effort,updated_at,source,archived);
+        CREATE TABLE threads(id,model,reasoning_effort,updated_at,source,archived,created_at);
         CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id);
         INSERT INTO threads VALUES \(rows.joined(separator:","));
         INSERT INTO thread_spawn_edges VALUES ('\(ids[0])','\(ids[1])');
@@ -143,6 +173,7 @@ final class PresenceTests: XCTestCase {
       let db = try CodexReader(root: path)
       let active = try db.sessions(now: 500, settings: Settings())
       XCTAssertEqual(active.count, 2)
+      XCTAssertEqual(active.map(\.start), [100, 100])
       XCTAssertEqual(active.filter(\.child).map(\.action), ["Running tests"])
       XCTAssertEqual(active.filter(\.goal).count, 1)
     }
@@ -163,6 +194,7 @@ final class CloudTests: XCTestCase {
       + "\u{1B}[10;5H●\u{1B}[10;7H☁️\u{1B}[10;9HPrivate\u{1B}[11;3H    Working  "
       + "\u{1B}[12;5H● Local\u{1B}[13;3H    Working  "
     XCTAssertEqual(CloudRows.count(screen), 1)
+    XCTAssertEqual(CloudRows.visible(screen), ["Private"])
     XCTAssertEqual(
       CloudPolicy.parse(Data((String(repeating: "loading", count: 10000) + screen).utf8)), 1)
     XCTAssertEqual(CloudRows.count(screen + screen), 1)

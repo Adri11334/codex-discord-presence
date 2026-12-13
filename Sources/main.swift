@@ -17,6 +17,8 @@ import Foundation
   var counter = TokenCounter()
   var tracker = AgentTracker()
   let cloud = CloudReader()
+  var cloudStarts = try CloudStarts(
+    path: Settings.directory.appendingPathComponent("cloud-starts.json"))
   var rpc: DiscordIPC?
   var previous: Data?
   var sentAt = 0
@@ -34,13 +36,15 @@ import Foundation
       countedAt = now
     }
     var agents = try db.sessions(now: now, settings: settings)
-    let remote =
+    let keys =
       settings.cloud == true
-      ? cloud.count(now: now, wait: mode != "--run", localActive: !agents.isEmpty) : 0
-    let report = remote.map(String.init) ?? "unavailable"
-    for _ in 0..<(remote ?? 0) {
+      ? cloud.identifiers(now: now, wait: mode != "--run", localActive: !agents.isEmpty) : []
+    if settings.cloud == true && mode == "--run" && cloud.pending { return }
+    let report = keys.map { String($0.count) } ?? "unavailable"
+    let dates = try cloudStarts.resolve(keys ?? [], now: now, save: mode == "--run")
+    for date in dates {
       agents.append(
-        Agent(model: "", effort: "", action: "Working in the cloud", start: now, updated: now))
+        Agent(model: "", effort: "", action: "Working in the cloud", start: date, updated: now))
     }
     let policy = settings.forDesktop(running: desktop, hasWork: !agents.isEmpty)
     let presence = tracker.update(agents, settings: policy, now: now, total: usage.total)

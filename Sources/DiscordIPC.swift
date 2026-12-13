@@ -131,7 +131,10 @@
         let value = assets?[key] as? String ?? "-"
         return UInt64(value) == nil ? "-" : value
       }
-      acknowledged = "type=\(data["type"] ?? "-") assets=\(keys)"
+      let timestamps = data["timestamps"] as? [String: Any]
+      let raw = (timestamps?["start"] as? NSNumber)?.int64Value ?? 0
+      let start = raw > 10_000_000_000 ? raw / 1000 : raw
+      acknowledged = "start=\(start) type=\(data["type"] ?? "-") assets=\(keys)"
     }
   }
 #endif
