@@ -77,15 +77,50 @@ final class PresenceTests: XCTestCase {
     XCTAssertEqual(TokenCounter.tooltip(99_999_999_999), "99.99B tokens processed · Lifetime")
   }
   func testNoDoubleCounting() throws {
-    func sample(_ total: Int) -> Data {
-      Data(
-        #"{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":\#(total),"cached_input_tokens":9},"last_token_usage":{"total_tokens":11}}}}"#
-          .utf8)
+    let response = Data(
+      #"{"id":2,"result":{"summary":{"lifetimeTokens":28769123456},"dailyUsageBuckets":[{"tokens":28769123456}]}}"#
+        .utf8)
+    let total = try TokenCounter.lifetime(response)
+    XCTAssertEqual(total, 28_769_123_456)
+    XCTAssertEqual(TokenCounter.tooltip(total), "28.77B tokens processed · Lifetime")
+    for value in ["null", "-1", "true", "1.5"] {
+      let invalid = Data(#"{"id":2,"result":{"summary":{"lifetimeTokens":\#(value)}}}"#.utf8)
+      XCTAssertThrowsError(try TokenCounter.lifetime(invalid))
     }
-    XCTAssertEqual(try TokenCounter.baseline(sample(11)), 0)
-    XCTAssertEqual(try TokenCounter.baseline(sample(55_000_000_000)), 55_000_000_000)
-    XCTAssertNil(
-      try TokenCounter.baseline(Data(#"{"payload":{"type":"token_count","info":null}}"#.utf8)))
+    XCTAssertThrowsError(try TokenCounter.lifetime(Data(#"{"id":2,"error":{"code":-1}}"#.utf8)))
+  }
+
+  func testAccountCacheAndSixHourSchedule() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var counter = TokenCounter(cache: url)
+    try counter.refresh(now: 100) { 21_000_000_000 }
+    defer { try! FileManager.default.removeItem(at: url) }
+    try counter.refresh(now: 21699) {
+      XCTFail("early read")
+      return 0
+    }
+    XCTAssertEqual(counter.source, "account")
+    try counter.refresh(now: 21700) { throw TokenCounter.Failure.timeout }
+    XCTAssertEqual(counter.source, "cached")
+    XCTAssertEqual(counter.snapshot?.total, 21_000_000_000)
+    try counter.refresh(now: 21701) {
+      XCTFail("retry loop")
+      return 0
+    }
+    var restarted = TokenCounter(cache: url)
+    try restarted.load()
+    try restarted.refresh(now: 21710) { throw TokenCounter.Failure.unavailable }
+    XCTAssertEqual(restarted.snapshot, counter.snapshot)
+    try restarted.refresh(now: 43310) { 23_000_000_000 }
+    XCTAssertEqual(restarted.snapshot?.total, 23_000_000_000)
+    XCTAssertEqual(restarted.source, "account")
+  }
+
+  func testFirstOfflineLaunch() throws {
+    var counter = TokenCounter()
+    try counter.refresh(now: 100) { throw TokenCounter.Failure.unavailable }
+    XCTAssertNil(counter.snapshot)
+    XCTAssertEqual(counter.source, "unavailable")
   }
   func testPayloadPrivacy() throws {
     var t = AgentTracker()

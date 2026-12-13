@@ -12,6 +12,7 @@ import Foundation
     print("Usage: CodexPresence [--status | --check | --run]")
     exit(64)
   }
+  signal(SIGPIPE, SIG_IGN)
   let settings = try Settings.load()
   let db = try CodexReader(root: root)
   var counter = TokenCounter()
@@ -22,8 +23,6 @@ import Foundation
   var rpc: DiscordIPC?
   var previous: Data?
   var sentAt = 0
-  var countedAt = 0
-  var usage = (total: 0, excluded: 0)
   if settings.showTokens != false { try counter.load() }
 
   func tick() throws {
@@ -31,10 +30,11 @@ import Foundation
     let desktop = !NSRunningApplication.runningApplications(
       withBundleIdentifier: "com.openai.codex"
     ).isEmpty
-    if settings.showTokens != false && now - countedAt >= 60 {
-      usage = try counter.count(db)
-      countedAt = now
+    if settings.showTokens != false && mode == "--run" {
+      try counter.refresh(now: now, fetch: AccountUsage.read)
     }
+    let total = counter.snapshot?.total ?? 0
+    let usage = settings.showTokens == false ? "disabled" : counter.source
     var agents = try db.sessions(now: now, settings: settings)
     let keys =
       settings.cloud == true
@@ -47,12 +47,12 @@ import Foundation
         Agent(model: "", effort: "", action: "Working in the cloud", start: date, updated: now))
     }
     let policy = settings.forDesktop(running: desktop, hasWork: !agents.isEmpty)
-    let presence = tracker.update(agents, settings: policy, now: now, total: usage.total)
+    let presence = tracker.update(agents, settings: policy, now: now, total: total)
     let packet = try JSONSerialization.data(
       withJSONObject: presence?.payload ?? [:], options: [.sortedKeys])
     if mode != "--run" {
       print(
-        "desktop=\(desktop) active=\(agents.count) cloud=\(report) children=\(agents.filter(\.child).count) tokens=\(usage.total) excluded=\(usage.excluded)"
+        "desktop=\(desktop) active=\(agents.count) cloud=\(report) children=\(agents.filter(\.child).count) tokens=\(total) source=\(usage)"
       )
       print(String(decoding: packet, as: UTF8.self))
       if mode == "--check" {
@@ -84,7 +84,8 @@ import Foundation
     let status =
       presence == nil
       ? "idle"
-      : "desktop=\(desktop) active=\(agents.count) cloud=\(report) " + (rpc?.acknowledged ?? "")
+      : "desktop=\(desktop) active=\(agents.count) cloud=\(report) tokens=\(total) source=\(usage) "
+        + (rpc?.acknowledged ?? "")
     try Data("\(now) \(status)\n".utf8).write(
       to: Settings.directory.appendingPathComponent("status"), options: .atomic)
     if presence == nil { rpc = nil }

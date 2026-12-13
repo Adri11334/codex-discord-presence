@@ -14,7 +14,7 @@ Requires macOS 13+, a Swift 5.9+ toolchain, Discord Desktop with activity sharin
 ./install.sh
 ```
 
-The installer builds locally, previews the outgoing fields, copies the executable under ~/Library/Application Support/CodexDiscordPresence and registers local.codex-discord-presence for your login session. You can close the terminal. The first history scan may take several minutes. An existing Homebrew zstd executable enables compressed archives. Without it, unindexed compressed threads are excluded. The installer does not install system packages.
+The installer builds locally, previews the outgoing fields, copies the executable under ~/Library/Application Support/CodexDiscordPresence and registers local.codex-discord-presence for your login session. You can close the terminal. The token badge requires the signed-in Codex CLI bundled with /Applications/ChatGPT.app and an account that supports account usage. The installation preview uses the existing cache, so on first launch the badge appears only after the service retrieves the account total. The installer does not install system packages.
 
 The default Discord application ID is public. No Discord bot token, OAuth setup or separate account is needed. Stop other Codex integrations first to prevent duplicate cards. The installer leaves them alone.
 
@@ -23,7 +23,7 @@ The default Discord application ID is public. No Discord bot token, OAuth setup 
 - The default activity is Watching. Discord chooses the translated heading and the order relative to other cards. Refreshing cannot pin a card.
 - A single agent shows a category inferred from the latest item. Multiple agents show “Orchestrating N agents”. Local child threads count individually when active. Only the newest turn in each non-archived thread qualifies. A stale cutoff limits abandoned turns and may miss long silent jobs.
 - The timer shows the age of the oldest currently active thread, including pauses. It recalculates when the set of active threads changes and retains the last start while awaiting input. Local threads use their creation timestamp, falling back to turn start when unavailable. After work stops, “Awaiting input” stays visible while Codex Desktop is running, even if its window is closed. Quit the app to clear the card when no work is detected. Active CLI and cloud work can keep the card visible. A service starting without work stays hidden.
-- A badge appears at 10 billion tokens. Its tooltip is public to viewers who can see your activity. The lifetime estimate uses each indexed local thread once, including archived threads and cache hits already in total tokens. When the first cumulative event differs from its single-call amount, the initial cumulative value is excluded as potentially inherited. Missing history, copied events, resets and changing formats can affect accuracy. This estimate is independent of billing and official awards.
+- A badge appears at 10 billion tokens. Its tooltip is public to viewers who can see your activity. With token display enabled (default), the daemon reads [account/usage/read](https://learn.chatgpt.com/docs/app-server) through the bundled app server at startup and every six hours thereafter. This contacts OpenAI independently of the cloud agent setting. Only summary.lifetimeTokens determines the badge and tooltip. The service never adds daily buckets, local thread counters or cache hits. The displayed value is rounded to two decimals without rounding up to a higher badge tier. The account total may lag recent activity. This badge is unofficial.
 - Local selection uses an ordered model preference, then actual effort, then recency. A model and its effort always come from the same thread. The priority list is a preference, not a benchmark. Unknown aliases are hidden.
 
 ## Optional settings
@@ -41,7 +41,7 @@ Create ~/.config/codex-discord-presence/config.json. Omit any keys to use their 
 }
 ```
 
-Supported types are watching, listening, playing and competing. Refresh defaults to 45 seconds for unchanged cards and is bounded to 10–60 seconds while active. Omit idleSeconds to follow the desktop app. Set it to a fixed number of seconds to override this behavior, or 0 to clear on the first idle poll. Set showTokens to false to hide the badge and skip token indexing. An optional applicationID string selects your own Discord app with image keys codex_square, silver, black and blue. Restart after editing.
+Supported types are watching, listening, playing and competing. Refresh defaults to 45 seconds for unchanged cards and is bounded to 10–60 seconds while active. Omit idleSeconds to follow the desktop app. Set it to a fixed number of seconds to override this behavior, or 0 to clear on the first idle poll. Set showTokens to false to hide the badge and skip account usage reads. An optional applicationID string selects your own Discord app with image keys codex_square, silver, black and blue. Restart after editing.
 
 ```sh
 launchctl kickstart -k "gui/$(id -u)/local.codex-discord-presence"
@@ -51,7 +51,7 @@ launchctl kickstart -k "gui/$(id -u)/local.codex-discord-presence"
 
 Cloud defaults to off. Enabling it launches the signed-in CLI bundled with /Applications/ChatGPT.app once per minute during work, or every three minutes with no detected work, to read the visible English agent overview using `codex agents --cloud`. That command contacts OpenAI. Only cloud rows marked Working are added. The overview is processed in memory. A local cloud-starts.json file stores SHA-256 fingerprints of visible labels and timestamps. Titles and fingerprints are never sent to Discord. The CLI may maintain its own logs. No custom API key or credential parsing is used.
 
-The overview is sampled, not a complete cloud API. Hidden children, off-screen sessions, remote models, exact creation dates and cloud usage are unavailable in this overview. The daemon remembers the first active observation across restarts unless a known creation date is already cached. Renaming a thread or reusing its truncated label may reset or misattribute its timestamp. Ambiguous active rows use the observation time. Only locally indexed usage counts toward the badge. A cloud-only card displays Codex Cloud. If the CLI changes its layout or cannot connect, the service continues with local counts. A probe can take up to 20 seconds. A new remote-only session can take up to three minutes plus probe time to appear after an idle period.
+The overview is sampled, not a complete cloud API. Hidden children, off-screen sessions, remote models, exact creation dates and cloud usage are unavailable in this overview. The daemon remembers the first active observation across restarts unless a known creation date is already cached. Renaming a thread or reusing its truncated label may reset or misattribute its timestamp. Ambiguous active rows use the observation time. A cloud-only card displays Codex Cloud. If the CLI changes its layout or cannot connect, the service continues with local counts. A probe can take up to 20 seconds. A new remote-only session can take up to three minutes plus probe time to appear after an idle period.
 
 ## Diagnostics and removal
 
@@ -64,7 +64,7 @@ launchctl print "gui/$(id -u)/local.codex-discord-presence"
 ./uninstall.sh
 ```
 
-The status file records the last acknowledged activity, including the start time in Unix seconds when returned by Discord, idle state or retry reason. The preview does not know the running service's timer or idle grace period. Uninstall removes the LaunchAgent and executable and retains configuration and local baseline cache. The cache contains thread IDs and numeric offsets. No project telemetry is collected.
+The status file records the last acknowledged activity, including the start time in Unix seconds when returned by Discord, idle state or retry reason. The preview reads the saved account total without triggering another usage request. It does not know the running service's idle grace period. The token source in the service status is account after a successful read, cached after a failed refresh with a saved value, unavailable before any valid response, or disabled. A missing total hides the badge. The last verified value survives restarts and is reused if the account service is unavailable. The cache is per macOS user, so switching ChatGPT accounts while offline can leave the previous total visible until a successful refresh. Uninstall removes the LaunchAgent and executable and retains configuration and local caches. The account-usage-v1.json file in ~/.config/codex-discord-presence contains only the total and its retrieval time. The old baselines-v1.json file, if present, is unused. No project telemetry is collected.
 
 ## Development
 
