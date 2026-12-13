@@ -5,7 +5,7 @@
   enum RPCError: Error {
     case unavailable, disconnected, invalidFrame
     case rejected(Int)
-    case timeout
+    case timeout, activityMismatch
   }
 
   final class DiscordIPC {
@@ -120,6 +120,12 @@
       throw RPCError.timeout
     }
 
+    static func verifyDetails(_ requested: String, echoed: String?) throws -> Bool {
+      guard let echoed else { return false }
+      guard requested == echoed else { throw RPCError.activityMismatch }
+      return true
+    }
+
     func set(_ presence: Presence?) throws {
       let nonce = UUID().uuidString
       let activity: Any = presence.map { $0.payload as Any } ?? NSNull()
@@ -134,7 +140,12 @@
       let timestamps = data["timestamps"] as? [String: Any]
       let raw = (timestamps?["start"] as? NSNumber)?.int64Value ?? 0
       let start = raw > 10_000_000_000 ? raw / 1000 : raw
-      acknowledged = "start=\(start) type=\(data["type"] ?? "-") assets=\(keys)"
+      let confirmed =
+        try presence.map {
+          try Self.verifyDetails($0.details, echoed: data["details"] as? String)
+        } ?? false
+      acknowledged =
+        "detailsConfirmed=\(confirmed) start=\(start) type=\(data["type"] ?? "-") assets=\(keys)"
     }
   }
 #endif

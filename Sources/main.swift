@@ -27,15 +27,21 @@ import Foundation
 
   func tick() throws {
     let now = Int(Date().timeIntervalSince1970)
-    let desktop = !NSRunningApplication.runningApplications(
+    let applications = NSRunningApplication.runningApplications(
       withBundleIdentifier: "com.openai.codex"
-    ).isEmpty
+    )
+    let desktop = !applications.isEmpty
+    let launch = applications.compactMap { $0.launchDate }.min().map {
+      Int($0.timeIntervalSince1970)
+    }
     if settings.showTokens != false && mode == "--run" {
       try counter.refresh(now: now, fetch: AccountUsage.read)
     }
     let total = counter.snapshot?.total ?? 0
     let usage = settings.showTokens == false ? "disabled" : counter.source
-    var agents = try db.sessions(now: now, settings: settings)
+    var agents = try db.sessions(now: now, settings: settings, desktopLaunch: launch)
+    let local = agents.count
+    let children = agents.filter(\.child).count
     let keys =
       settings.cloud == true
       ? cloud.identifiers(now: now, wait: mode != "--run", localActive: !agents.isEmpty) : []
@@ -52,7 +58,7 @@ import Foundation
       withJSONObject: presence?.payload ?? [:], options: [.sortedKeys])
     if mode != "--run" {
       print(
-        "desktop=\(desktop) active=\(agents.count) cloud=\(report) children=\(agents.filter(\.child).count) tokens=\(total) source=\(usage)"
+        "desktop=\(desktop) active=\(agents.count) local=\(local) cloud=\(report) children=\(children) tokens=\(total) source=\(usage)"
       )
       print(String(decoding: packet, as: UTF8.self))
       if mode == "--check" {
@@ -84,7 +90,7 @@ import Foundation
     let status =
       presence == nil
       ? "idle"
-      : "desktop=\(desktop) active=\(agents.count) cloud=\(report) tokens=\(total) source=\(usage) "
+      : "desktop=\(desktop) active=\(agents.count) local=\(local) cloud=\(report) children=\(children) tokens=\(total) source=\(usage) "
         + (rpc?.acknowledged ?? "")
     try Data("\(now) \(status)\n".utf8).write(
       to: Settings.directory.appendingPathComponent("status"), options: .atomic)

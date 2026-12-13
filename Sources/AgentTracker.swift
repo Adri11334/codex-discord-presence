@@ -37,39 +37,43 @@ enum CloudRows {
 
   static func visible(_ screen: String) -> [String]? {
     let rows = screen.split(separator: "\u{1B}", omittingEmptySubsequences: false)
-    var cloudLine: Int?
-    var working = [Int: String]()
-    var label = ""
-    var recognized = false
+    var labels = [Int: String]()
+    var states = [Int: Bool]()
     var line = -1
     for part in rows {
+      if part.hasPrefix("[2J") {
+        labels.removeAll()
+        states.removeAll()
+        line = -1
+        continue
+      }
       if let cursor = part.prefixMatch(of: #/^\[([0-9]+);[0-9]+H/#), let n = Int(cursor.1) {
         line = n
       }
       if part.unicodeScalars.contains("☁"), line > 0 {
-        cloudLine = line
-        label = ""
+        labels[line] = ""
+        states.removeValue(forKey: line)
         continue
       }
-      if cloudLine == line {
-        label += part.replacing(#/^\[[0-9;]*[mH]/#, with: "")
+      let value = part.replacing(#/^\[[0-9;]*[mH]/#, with: "")
+      if labels[line] != nil {
+        labels[line]?.append(contentsOf: value)
         continue
       }
-      guard let previous = cloudLine, line == previous + 1 else { continue }
-      let text = part.replacing(#/^\[[0-9;]*[mH]/#, with: "").trimmingCharacters(in: .whitespaces)
-      if text == "Working" {
-        working[line] =
-          label.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(
-            in: CharacterSet(charactersIn: "…")
-          ).precomposedStringWithCanonicalMapping
-        recognized = true
-      }
-      if ["Ready", "Failed", "Stopped", "Waiting", "Done"].contains(text) {
-        working.removeValue(forKey: line)
-        recognized = true
+      guard labels[line - 1] != nil else { continue }
+      switch value.trimmingCharacters(in: .whitespacesAndNewlines) {
+      case "Working": states[line - 1] = true
+      case "Ready", "Failed", "Stopped", "Waiting", "Done": states[line - 1] = false
+      default: continue
       }
     }
-    return recognized ? working.keys.sorted().compactMap { working[$0] } : nil
+    guard !labels.isEmpty, states.count == labels.count else { return nil }
+    return labels.keys.sorted().compactMap { row in
+      guard states[row] == true else { return nil }
+      return labels[row]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+        .precomposedStringWithCanonicalMapping
+    }
   }
 }
 

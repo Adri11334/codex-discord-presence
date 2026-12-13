@@ -69,35 +69,36 @@ enum CloudPolicy {
     let state: DB
     let history: DB
     let goals: DB?
+    let activity: SessionActivity
     init(root: URL) throws {
       self.root = root
       state = try DB(root.appendingPathComponent("state_5.sqlite"))
+      activity = try SessionActivity(root: root, state: state)
       history = try DB(root.appendingPathComponent("thread_history_1.sqlite"))
       let path = root.appendingPathComponent("goals_1.sqlite")
       goals = FileManager.default.fileExists(atPath: path.path) ? try DB(path) : nil
     }
-    func sessions(now: Int, settings: Settings) throws -> [Agent] {
+    func sessions(now: Int, settings: Settings, desktopLaunch: Int? = nil) throws -> [Agent] {
       let since = now - max(30, settings.staleSeconds ?? 300)
       let activeGoals = Set(
         try goals?.query("SELECT thread_id FROM thread_goals WHERE status='active'").map { $0[0] }
           ?? [])
-      let threads = try state.query(
-        """
-        SELECT id,model,reasoning_effort,updated_at,created_at,EXISTS(
-          SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id=t.id) OR source LIKE '%subagent%'
-        FROM threads t WHERE archived=0 AND updated_at>=\(since)
-        """)
+      let (threads, live) = try activity.candidates(
+        state: state, since: since, desktopLaunch: desktopLaunch)
       var agents = [Agent]()
       for row in threads {
         guard UUID(uuidString: row[0]) != nil else { continue }
         let turn = try history.query(
           """
-          SELECT turn_id,started_at,status FROM thread_turns WHERE thread_id='\(row[0])'
-          ORDER BY started_at DESC,rollout_ordinal DESC LIMIT 1
+          SELECT turn_id,started_at,status,rollout_ordinal FROM thread_turns WHERE thread_id='\(row[0])'
+          ORDER BY rollout_ordinal DESC,started_at DESC LIMIT 1
           """)
-        guard let t = turn.first, t[2] == "inProgress", UUID(uuidString: t[0]) != nil else {
-          continue
-        }
+        guard
+          let activeID = try activity.activeTurn(
+            row: row, turn: turn.first, live: live.contains(row[0])),
+          UUID(uuidString: activeID) != nil
+        else { continue }
+        let created = Int(row[4]) ?? 0
         // Only return a fixed category. Never retrieve command text or tool arguments.
         let items = try history.query(
           """
@@ -111,13 +112,13 @@ enum CloudPolicy {
             WHEN item_type='mcpToolCall' THEN 'Using tools'
             WHEN item_type='imageGeneration' THEN 'Generating images'
             ELSE 'Thinking' END
-          FROM thread_items WHERE thread_id='\(row[0])' AND turn_id='\(t[0])'
+          FROM thread_items WHERE thread_id='\(row[0])' AND turn_id='\(activeID)'
           ORDER BY rollout_ordinal DESC LIMIT 1
           """)
         agents.append(
           Agent(
             model: row[1], effort: row[2], action: items.first?[0] ?? "Thinking",
-            start: (Int(row[4]) ?? 0) > 0 ? Int(row[4])! : (Int(t[1]) ?? now),
+            start: created > 0 ? created : (turn.first.flatMap { Int($0[1]) } ?? now),
             updated: Int(row[3]) ?? now,
             child: row[5] == "1", goal: activeGoals.contains(row[0])))
       }
@@ -135,7 +136,7 @@ enum CloudPolicy {
     private let lock = NSLock()
     private var last = 0
     private var busy = false
-    private var current: [String]?
+    private var snapshot = CloudSnapshot()
     private var sampled = false
     var pending: Bool {
       lock.lock()
@@ -149,6 +150,7 @@ enum CloudPolicy {
       if wait { return sample() }
       lock.lock()
       defer { lock.unlock() }
+      let current = snapshot.current(now: now)
       let interval = CloudPolicy.interval(localActive: localActive, remote: current?.count)
       if !busy && now - last >= interval {
         busy = true
@@ -157,12 +159,12 @@ enum CloudPolicy {
           let result = sample()
           lock.lock()
           sampled = true
-          current = result
+          snapshot.record(result, now: now)
           busy = false
           lock.unlock()
         }
       }
-      return now - last > interval + 30 ? nil : current
+      return current
     }
 
     private func sample() -> [String]? {
@@ -186,13 +188,7 @@ enum CloudPolicy {
       proc.standardInput = tty
       proc.standardOutput = tty
       proc.standardError = tty
-      do { try proc.run() } catch {
-        // Disable the failed probe for this cycle. Local status stays independent.
-        lock.lock()
-        current = nil
-        lock.unlock()
-        return nil
-      }
+      guard (try? proc.run()) != nil else { return nil }
       defer {
         if proc.isRunning { proc.terminate() }
         proc.waitUntilExit()
