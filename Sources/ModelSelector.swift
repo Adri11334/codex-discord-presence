@@ -31,6 +31,19 @@ struct Settings: Codable {
   }
   static let home = FileManager.default.homeDirectoryForCurrentUser
   static let directory = home.appendingPathComponent(".config/codex-discord-presence")
+  static func inheritedBadge() -> Bool {
+    if let value = ProcessInfo.processInfo.environment["PRESENCE_LEGACY_BADGE"] {
+      return value == "1"
+    }
+    let url = home.appendingPathComponent("Library/LaunchAgents/local.codex-discord-presence.plist")
+    guard let data = try? PrivateFiles.read(url, maxBytes: 16_384),
+      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
+        as? [String: Any],
+      let environment = plist["EnvironmentVariables"] as? [String: String]
+    else { return false }
+    return environment["PRESENCE_LEGACY_BADGE"] == "1"
+  }
+
   enum Invalid: String, Error {
     case unknownKey, invalidValue, applicationID, duration, priority, version
   }

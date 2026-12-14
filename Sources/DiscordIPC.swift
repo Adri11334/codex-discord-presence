@@ -1,9 +1,9 @@
 #if os(macOS)
-  import Foundation
   import Darwin
+  import Foundation
 
   enum RPCError: Error {
-    case unavailable, disconnected, invalidFrame
+    case unavailable, disconnected, invalidFrame, untrusted
     case rejected(Int)
     case timeout, activityMismatch
   }
@@ -12,108 +12,133 @@
     private let fd: Int32
     private(set) var acknowledged = ""
     deinit { close(fd) }
+    init(owning fd: Int32) { self.fd = fd }
 
-    static func connect(appID: String) throws -> DiscordIPC {
+    static func connect(appID: String, deadline: Deadline = Deadline(seconds: 4)) throws
+      -> DiscordIPC
+    {
       let vars = ProcessInfo.processInfo.environment
       let paths =
-        ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"].compactMap { vars[$0] }
-        + [NSTemporaryDirectory(), "/tmp"]
-      for dir in paths {
-        for i in 0..<10 {
-          let path = URL(fileURLWithPath: dir).appendingPathComponent("discord-ipc-\(i)").path
+        [NSTemporaryDirectory()]
+        + ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"].compactMap { vars[$0] } + ["/tmp"]
+      var tried = Set<String>()
+      var last = RPCError.unavailable
+      for dir in paths where dir.hasPrefix("/") {
+        for number in 0..<10 {
+          guard !deadline.expired else { throw RPCError.timeout }
+          let path = URL(fileURLWithPath: dir).appendingPathComponent("discord-ipc-\(number)").path
           var info = stat()
-          guard lstat(path, &info) == 0, info.st_uid == getuid(),
-            info.st_mode & S_IFMT == S_IFSOCK
+          guard tried.insert(path).inserted, lstat(path, &info) == 0,
+            info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFSOCK
           else { continue }
-          if let client = DiscordIPC(path: path) {
-            try client.send(0, object: ["v": 1, "client_id": appID])
-            _ = try client.receive(nonce: nil)
+          do {
+            let client = try open(path, deadline: deadline)
+            try client.handshake(appID: appID, deadline: deadline, validate: ClientTrust.discord)
             return client
+          } catch RPCError.rejected(let code) {
+            throw RPCError.rejected(code)
+          } catch let error as RPCError {
+            last = error  // Discard the failed candidate and try the next one within the budget.
           }
         }
       }
-      throw RPCError.unavailable
+      throw last
     }
 
-    private init?(path: String) {
+    private static func open(_ path: String, deadline: Deadline) throws -> DiscordIPC {
       var addr = sockaddr_un()
       addr.sun_family = sa_family_t(AF_UNIX)
-      let bytes = Array(path.utf8) + [UInt8(0)]
-      guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+      let bytes = Array(path.utf8) + [0]
+      guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+        throw RPCError.unavailable
+      }
       withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
       let size = socklen_t(MemoryLayout<sockaddr_un>.size)
       addr.sun_len = UInt8(size)
-      let socketFD = socket(AF_UNIX, SOCK_STREAM, 0)
-      guard socketFD >= 0 else { return nil }
-      fd = socketFD
-      var timeout = timeval(tv_sec: 4, tv_usec: 0)
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      guard fd >= 0 else { throw RPCError.unavailable }
+      let client = DiscordIPC(owning: fd)
+      try Deadline.nonblocking(fd)
       var one: Int32 = 1
-      setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
-      for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
-        setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout<timeval>.size))
+      guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4) == 0 else {
+        throw RPCError.disconnected
       }
       let result = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(socketFD, $0, size) }
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, size) }
       }
-      if result != 0 { return nil }
+      if result != 0 {
+        guard errno == EINPROGRESS || errno == EAGAIN else { throw RPCError.unavailable }
+        guard try deadline.wait(fd, POLLOUT) else { throw RPCError.timeout }
+        var error: Int32 = 0
+        var length: socklen_t = 4
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0 else {
+          throw RPCError.unavailable
+        }
+      }
+      return client
     }
 
-    private func send(_ opcode: UInt32, object: [String: Any]) throws {
-      try writeFrame(opcode, try JSONSerialization.data(withJSONObject: object))
+    func handshake(appID: String, deadline: Deadline, validate: (Int32) -> Bool) throws {
+      guard validate(fd) else { throw RPCError.untrusted }
+      let request: [String: Any] = ["v": 1, "client_id": appID]
+      try writeFrame(0, JSONSerialization.data(withJSONObject: request), deadline: deadline)
+      _ = try receive(nonce: nil, deadline: deadline)
     }
-    private func writeFrame(_ opcode: UInt32, _ payload: Data) throws {
+
+    private func writeFrame(_ opcode: UInt32, _ payload: Data, deadline: Deadline) throws {
+      guard payload.count <= 1_048_576 else { throw RPCError.invalidFrame }
       var packet = [opcode.littleEndian, UInt32(payload.count).littleEndian].withUnsafeBytes {
         Data($0)
       }
       packet.append(payload)
-      try packet.withUnsafeBytes { buffer in
-        var sent = 0
-        while sent < buffer.count {
-          let n = Darwin.write(fd, buffer.baseAddress! + sent, buffer.count - sent)
-          guard n > 0 else { throw RPCError.disconnected }
-          sent += n
-        }
-      }
+      try deadline.write(packet, to: fd)
     }
 
-    private func read(_ size: Int) throws -> Data {
+    private func read(_ size: Int, deadline: Deadline) throws -> Data {
       guard size <= 1_048_576 else { throw RPCError.invalidFrame }
       var data = Data(count: size)
       try data.withUnsafeMutableBytes { raw in
         var offset = 0
         while offset < size {
-          let n = Darwin.read(fd, raw.baseAddress! + offset, size - offset)
-          guard n > 0 else { throw RPCError.disconnected }
-          offset += n
+          guard try deadline.wait(fd, POLLIN) else { throw RPCError.timeout }
+          let count = Darwin.read(fd, raw.baseAddress! + offset, size - offset)
+          if count < 0 && (errno == EAGAIN || errno == EINTR) { continue }
+          guard count > 0 else { throw RPCError.disconnected }
+          offset += count
         }
       }
       return data
     }
 
-    private func receive(nonce: String?) throws -> [String: Any] {
+    func receive(nonce: String?, deadline: Deadline) throws -> [String: Any] {
       for _ in 0..<16 {
-        let header = try read(8)
+        let header = try read(8, deadline: deadline)
         let op = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
-        let size = header.withUnsafeBytes {
+        let length = header.withUnsafeBytes {
           $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian
         }
-        let body = try read(Int(size))
+        let body = try read(Int(length), deadline: deadline)
         if op == 3 {
-          try writeFrame(4, body)
+          try writeFrame(4, body, deadline: deadline)
           continue
         }
         if op == 4 { continue }
-        guard let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
-          throw RPCError.invalidFrame
-        }
+        guard op == 1 || op == 2,
+          let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { throw RPCError.invalidFrame }
         let event = obj["evt"] as? String
-        let data = obj["data"] as? [String: Any] ?? [:]
+        let command = obj["cmd"] as? String
+        let data = obj["data"] as? [String: Any]
         if op == 2 || event == "ERROR" {
-          throw RPCError.rejected(data["code"] as? Int ?? obj["code"] as? Int ?? -1)
+          throw RPCError.rejected(data?["code"] as? Int ?? obj["code"] as? Int ?? -1)
         }
         if let nonce {
-          if obj["nonce"] as? String == nonce { return data }
-        } else if event == "READY" {
+          guard obj["nonce"] as? String == nonce else { continue }
+          guard command == "SET_ACTIVITY", obj["evt"] == nil || obj["evt"] is NSNull,
+            data != nil || obj["data"] is NSNull
+          else { throw RPCError.invalidFrame }
+          return data ?? [:]
+        } else if event == "READY", command == "DISPATCH", data != nil {
           return [:]
         }
       }
@@ -126,26 +151,34 @@
       return true
     }
 
-    func set(_ presence: Presence?) throws {
+    static func summary(_ data: [String: Any], requested: String?) throws -> String {
+      let assets = data["assets"] as? [String: Any]
+      let keys = ["large_image", "small_image"].map { key in
+        guard let value = assets?[key] as? String, let id = UInt64(value) else { return "-" }
+        return String(id)
+      }
+      let timestamps = data["timestamps"] as? [String: Any]
+      let raw = max(0, (timestamps?["start"] as? NSNumber)?.int64Value ?? 0)
+      let start = raw > 10_000_000_000 ? raw / 1000 : raw
+      let confirmed =
+        try requested.map { try verifyDetails($0, echoed: data["details"] as? String) } ?? false
+      var type = "-"
+      if let value = data["type"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+        let code = Int(value.stringValue), [0, 2, 3, 5].contains(code)
+      {
+        type = String(code)
+      }
+      return "detailsConfirmed=\(confirmed) start=\(start) type=\(type) assets=\(keys)"
+    }
+
+    func set(_ presence: Presence?, deadline: Deadline = Deadline(seconds: 4)) throws {
       let nonce = UUID().uuidString
       let activity: Any = presence.map { $0.payload as Any } ?? NSNull()
       let args: [String: Any] = ["pid": Int(getpid()), "activity": activity]
-      try send(1, object: ["cmd": "SET_ACTIVITY", "args": args, "nonce": nonce])
-      let data = try receive(nonce: nonce)
-      let assets = data["assets"] as? [String: Any]
-      let keys = ["large_image", "small_image"].map { key in
-        let value = assets?[key] as? String ?? "-"
-        return UInt64(value) == nil ? "-" : value
-      }
-      let timestamps = data["timestamps"] as? [String: Any]
-      let raw = (timestamps?["start"] as? NSNumber)?.int64Value ?? 0
-      let start = raw > 10_000_000_000 ? raw / 1000 : raw
-      let confirmed =
-        try presence.map {
-          try Self.verifyDetails($0.details, echoed: data["details"] as? String)
-        } ?? false
-      acknowledged =
-        "detailsConfirmed=\(confirmed) start=\(start) type=\(data["type"] ?? "-") assets=\(keys)"
+      let request: [String: Any] = ["cmd": "SET_ACTIVITY", "args": args, "nonce": nonce]
+      try writeFrame(1, JSONSerialization.data(withJSONObject: request), deadline: deadline)
+      let data = try receive(nonce: nonce, deadline: deadline)
+      acknowledged = try Self.summary(data, requested: presence?.details)
     }
   }
 #endif

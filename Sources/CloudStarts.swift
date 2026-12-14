@@ -26,8 +26,10 @@ struct CloudStarts {
   }
 
   private static func bounded(_ entries: [String: Entry]) -> [String: Entry] {
-    let valid = entries.filter { !$0.key.isEmpty && $0.key.utf8.count <= 64
-      && $0.value.start > 0 && $0.value.start <= $0.value.seen }
+    let valid = entries.filter {
+      !$0.key.isEmpty && $0.key.utf8.count <= 64
+        && $0.value.start > 0 && $0.value.start <= $0.value.seen
+    }
     guard valid.count > limit else { return valid }
     let recent = valid.sorted { ($0.value.seen, $0.key) > ($1.value.seen, $1.key) }
     return Dictionary(uniqueKeysWithValues: recent.prefix(limit).map { ($0.key, $0.value) })

@@ -36,6 +36,11 @@ enum CloudRows {
       if let cursor, let n = Int(cursor.1) {
         line = (1...120).contains(n) ? n : -1
       }
+      if part.hasPrefix("[2K") {
+        labels[line] = nil
+        states[line] = nil
+        states[line - 1] = nil
+      }
       let value = part.replacing(#/^\[[0-9;]*[mHK]/#, with: "")
       let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
       if line > 0, let glyph = value.unicodeScalars.firstIndex(of: "☁") {
@@ -46,8 +51,8 @@ enum CloudRows {
       } else if labels[line] != nil {
         labels[line]?.append(contentsOf: value)
       } else if labels[line - 1] != nil {
-        if cursor != nil || part.hasPrefix("[2K") { states[line-1] = "" }
-        if !trimmed.isEmpty { states[line-1, default: ""].append(trimmed) }
+        if cursor != nil || part.hasPrefix("[2K") { states[line - 1] = "" }
+        if !trimmed.isEmpty { states[line - 1, default: ""].append(trimmed) }
       } else if trimmed == "No cloud agents" || trimmed == "No cloud sessions" {
         empty = true
       }
@@ -58,9 +63,10 @@ enum CloudRows {
       switch states[row] {
       case "Working":
         let value = labels[row] ?? ""
-        result.append(value.trimmingCharacters(in: .whitespacesAndNewlines)
-          .trimmingCharacters(in: CharacterSet(charactersIn: "…"))
-          .precomposedStringWithCanonicalMapping)
+        result.append(
+          value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+            .precomposedStringWithCanonicalMapping)
       case "Ready", "Failed", "Stopped", "Waiting", "Done": continue
       default: return nil
       }

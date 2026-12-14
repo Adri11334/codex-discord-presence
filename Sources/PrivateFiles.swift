@@ -1,4 +1,5 @@
 import Foundation
+
 #if os(macOS)
   import Darwin
 #else
@@ -54,7 +55,8 @@ enum PrivateFiles {
   }
 
   static func save(_ data: Data, to url: URL) throws {
-    let temporary = url.deletingLastPathComponent().appendingPathComponent(".tmp-" + UUID().uuidString)
+    let temporary = url.deletingLastPathComponent().appendingPathComponent(
+      ".tmp-" + UUID().uuidString)
     let fd = open(temporary.path, O_CREAT | O_WRONLY | O_CLOEXEC | O_EXCL, 0o600)
     guard fd >= 0 else { throw Failure.unavailable }
     defer { close(fd) }

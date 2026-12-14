@@ -5,7 +5,9 @@ struct AgentTracker {
   private var lastActive = 0
   private var last: Agent?
 
-  mutating func update(_ agents: [Agent], settings: Settings, now: Int, total: Int, elapsed: Int? = nil) -> Presence? {
+  mutating func update(
+    _ agents: [Agent], settings: Settings, now: Int, total: Int, elapsed: Int? = nil
+  ) -> Presence? {
     let clock = elapsed ?? now
     let idle = settings.idleSeconds ?? 300
     if idle == 0 || clock < lastActive || clock - lastActive > idle {
@@ -32,7 +34,7 @@ struct AgentTracker {
     return Presence(
       details: details,
       model: agent.remote
-        ? "Codex Cloud" : agent.label, start: min(started,now),
+        ? "Codex Cloud" : agent.label, start: min(started, now),
       tokens: settings.showTokens == false ? 0 : total,
       type: settings.activityType ?? .watching)
   }

@@ -1,0 +1,174 @@
+#if os(macOS)
+  import CryptoKit
+  import Darwin
+  import Foundation
+  import XCTest
+  @testable import CodexPresence
+
+  final class TransportTests: XCTestCase {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    override func setUpWithError() throws { try PrivateFiles.prepare(root) }
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
+
+    func pair(_ test: (Int32, Int32) throws -> Void) throws {
+      var pair: [Int32] = [-1, -1]
+      guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw RPCError.unavailable }
+      defer {
+        close(pair[0])
+        close(pair[1])
+      }
+      try Deadline.nonblocking(pair[0])
+      try test(pair[0], pair[1])
+    }
+    func frame(_ text: String, op: UInt32 = 1) -> Data {
+      let body = Data(text.utf8)
+      var data = [op.littleEndian, UInt32(body.count).littleEndian].withUnsafeBytes { Data($0) }
+      data.append(body)
+      return data
+    }
+    func testAccountScopeSeparatesWorkspaceRootAndKey() throws {
+      let key = SymmetricKey(size: .bits256)
+      let a = Data(
+        #"{"result":{"account":{"type":"chatgpt","workspaceName":"A"},"userId":"U"}}"#.utf8)
+      let b = Data(
+        #"{"result":{"account":{"type":"chatgpt","workspaceName":"B"},"userId":"U"}}"#.utf8)
+      let original = try AccountUsage.scope(a, root: root, key: key)
+      XCTAssertNotEqual(original, try AccountUsage.scope(b, root: root, key: key))
+      XCTAssertNotEqual(
+        original, try AccountUsage.scope(a, root: root.appendingPathComponent("two"), key: key))
+      XCTAssertNotEqual(
+        original, try AccountUsage.scope(a, root: root, key: SymmetricKey(size: .bits256)))
+      let missing = Data(#"{"result":{"account":{"type":"chatgpt"}}}"#.utf8)
+      XCTAssertThrowsError(try AccountUsage.scope(missing, root: root, key: key))
+    }
+
+    func testHandshakeValidatesBeforeSending() throws {
+      try pair { client, peer in
+        let rpc = DiscordIPC(owning: dup(client))
+        let deadline = Deadline(seconds: 1)
+        XCTAssertThrowsError(
+          try rpc.handshake(appID: "123", deadline: deadline, validate: { _ in false }))
+        XCTAssertFalse(try deadline.wait(peer, POLLIN, slice: 1))
+        let ready = frame(#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#)
+        try deadline.write(ready, to: peer)
+        try rpc.handshake(appID: "123", deadline: deadline, validate: { _ in true })
+        XCTAssertTrue(try deadline.wait(peer, POLLIN))
+      }
+    }
+
+    func testPingNonceAndMalformedReply() throws {
+      try pair { client, peer in
+        let rpc = DiscordIPC(owning: dup(client))
+        let deadline = Deadline(seconds: 1)
+        let stale = frame(#"{"cmd":"SET_ACTIVITY","nonce":"stale","data":null}"#)
+        let ok = frame(#"{"cmd":"SET_ACTIVITY","nonce":"expected","data":{"type":3}}"#)
+        try deadline.write(frame("ping", op: 3) + stale + ok, to: peer)
+        let data = try rpc.receive(nonce: "expected", deadline: deadline)
+        XCTAssertEqual(data["type"] as? Int, 3)
+        XCTAssertTrue(try deadline.wait(peer, POLLIN))
+        try deadline.write(frame(#"{"cmd":"DISPATCH","nonce":"expected","data":{}}"#), to: peer)
+        XCTAssertThrowsError(try rpc.receive(nonce: "expected", deadline: deadline))
+      }
+    }
+
+    func testFragmentTimeoutIsGlobal() throws {
+      try pair { client, peer in
+        let rpc = DiscordIPC(owning: dup(client))
+        let start = Deadline.time
+        let deadline = Deadline(seconds: 0.08)
+        try deadline.write(Data(frame("incomplete").prefix(9)), to: peer)
+        XCTAssertThrowsError(try rpc.receive(nonce: nil, deadline: deadline))
+        XCTAssertLessThan(Deadline.time - start, 0.8)
+      }
+    }
+
+    func testDiagnosticNeverEchoesFreeText() throws {
+      let raw: [String: Any] = [
+        "type": "unknown\nline", "assets": ["small_image": "unknown\nline"],
+      ]
+      let status = try DiscordIPC.summary(raw, requested: "Working")
+      XCTAssertFalse(status.contains("unknown"))
+      XCTAssertFalse(status.contains("\n"))
+      XCTAssertTrue(status.contains("type=-"))
+      XCTAssertTrue(status.contains("detailsConfirmed=false"))
+      let valid: [String: Any] = [
+        "type": 3, "timestamps": ["start": 1_700_000_000_000], "details": "Working",
+      ]
+      let confirmation = try DiscordIPC.summary(valid, requested: "Working")
+      XCTAssertTrue(confirmation.contains("type=3"))
+      XCTAssertTrue(confirmation.contains("start=1700000000"))
+      XCTAssertThrowsError(try DiscordIPC.summary(valid, requested: "Other"))
+    }
+
+    func testCloudFinalOutputAfterEOF() throws {
+      try pair { client, peer in
+        let deadline = Deadline(seconds: 1)
+        try deadline.write(Data("\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking".utf8), to: peer)
+        shutdown(peer, SHUT_WR)
+        XCTAssertEqual(try CloudReader.screen(fd: client, deadline: deadline), ["A"])
+      }
+    }
+
+    func testChildDeadlineAndRecovery() throws {
+      let variables = CLIProcess.environment(root: root, terminal: false)
+      XCTAssertEqual(Set(variables.keys), ["HOME", "CODEX_HOME", "LANG", "PATH", "TMPDIR"])
+      XCTAssertEqual(variables["CODEX_HOME"], root.path)
+      XCTAssertFalse(ClientTrust.validCLI(URL(fileURLWithPath: "/bin/cat")))
+      var child: pid_t = -1
+      let start = Deadline.time
+      try CLIProcess.child(
+        url: URL(fileURLWithPath: "/bin/sleep"), args: ["3"], root: root,
+        terminal: false, seconds: 0.15,
+        didLaunch: { pid in
+          child = pid
+          XCTAssertEqual(kill(pid, SIGSTOP), 0)
+        },
+        body: { fd, deadline in
+          XCTAssertFalse(try deadline.wait(fd, POLLIN))
+        })
+      XCTAssertLessThan(Deadline.time - start, 1.5)
+      XCTAssertGreaterThan(child, 0)
+      XCTAssertEqual(waitpid(child, nil, WNOHANG), -1)
+      XCTAssertEqual(errno, ECHILD)
+      try CLIProcess.child(
+        url: URL(fileURLWithPath: "/bin/cat"), args: [], root: root, terminal: false, seconds: 1
+      ) { fd, deadline in
+        try deadline.write(Data([65]), to: fd)
+        XCTAssertTrue(try deadline.wait(fd, POLLIN))
+        var byte: UInt8 = 0
+        XCTAssertEqual(Darwin.read(fd, &byte, 1), 1)
+        XCTAssertEqual(byte, 65)
+      }
+    }
+
+    func testSwitchedAccountNeverCommitsUnconfirmedUsage() throws {
+      let key = SymmetricKey(size: .bits256)
+      let cache = root.appendingPathComponent("account")
+      let counter = TokenCounter(cache: cache)
+      for user in ["B", "A"] {
+        try pair { client, peer in
+          let deadline = Deadline(seconds: 1)
+          let replies = [
+            #"{"id":1,"result":{}}"#,
+            #"{"id":3,"result":{"account":{"type":"chatgpt"},"userId":"A"}}"#,
+            #"{"id":2,"result":{"summary":{"lifetimeTokens":11000000000}}}"#,
+            #"{"id":4,"result":{"account":{"type":"chatgpt"},"userId":"\#(user)"}}"#,
+          ]
+          try deadline.write(Data((replies.joined(separator: "\n") + "\n").utf8), to: peer)
+          var server = AccountUsage(fd: client, deadline: deadline)
+          if user == "B" {
+            XCTAssertThrowsError(
+              try server.sample(
+                root: root, key: key, counter: counter, elapsed: 100, preview: false))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+          } else {
+            let result = try server.sample(
+              root: root, key: key, counter: counter, elapsed: 100, preview: false)
+            XCTAssertEqual(result.counter.snapshot?.total, 11_000_000_000)
+            XCTAssertEqual(result.scope.count, 64)
+          }
+        }
+      }
+    }
+  }
+#endif

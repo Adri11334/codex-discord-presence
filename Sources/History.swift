@@ -3,17 +3,20 @@
 
   extension DB {
     func turn(_ id: String) throws -> [String]? {
-      try query("""
+      try query(
+        """
         SELECT turn_id, started_at, status, rollout_ordinal
         FROM thread_turns WHERE thread_id=?
         ORDER BY rollout_ordinal DESC, started_at DESC, turn_id DESC LIMIT 1
-        """, [.text(id)]).first
+        """, [.text(id)]
+      ).first
     }
 
     /// Only a fixed category leaves SQLite. A malformed payload is local to this item.
     func action(_ id: String, turn: String?) throws -> String {
       guard let turn, UUID(uuidString: turn) != nil else { return "Thinking" }
-      let category = try query("""
+      let category = try query(
+        """
         WITH latest AS (
           SELECT item_type, item_json FROM thread_items WHERE thread_id=? AND turn_id=?
           ORDER BY rollout_ordinal DESC, item_type DESC LIMIT 1
@@ -35,7 +38,7 @@
           WHEN item_type='mcpToolCall' THEN 'Using tools'
           WHEN item_type='imageGeneration' THEN 'Generating images'
           ELSE 'Thinking' END FROM classified
-        """, [.text(id),.text(turn)])
+        """, [.text(id), .text(turn)])
       return category.first?.first ?? "Thinking"
     }
   }

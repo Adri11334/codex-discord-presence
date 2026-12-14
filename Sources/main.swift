@@ -2,121 +2,95 @@ import Foundation
 
 #if os(macOS)
   import Darwin
-  import AppKit
 
-  let root = URL(
-    fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"]
-      ?? Settings.home.appendingPathComponent(".codex").path)
-  let mode = CommandLine.arguments.dropFirst().first ?? "--run"
-  guard ["--run", "--status", "--check"].contains(mode) else {
-    print("Usage: CodexPresence [--status | --check | --run]")
-    exit(64)
+  @MainActor
+  func load(_ folder: URL) throws -> Runtime {
+    let root = URL(
+      fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"]
+        ?? Settings.home.appendingPathComponent(".codex").path, isDirectory: true
+    ).standardizedFileURL
+    let legacy = Settings.inheritedBadge()
+    let settings = try Settings.load(at: folder, legacy: legacy)
+    return try Runtime(root: root, folder: folder, settings: settings)
   }
-  signal(SIGPIPE, SIG_IGN)
-  let settings = try Settings.load()
-  let db = try CodexReader(root: root)
-  var counter = TokenCounter()
-  var tracker = AgentTracker()
-  let cloud = CloudReader()
-  var cloudStarts = try CloudStarts(
-    path: Settings.directory.appendingPathComponent("cloud-starts.json"))
-  var rpc: DiscordIPC?
-  var previous: Data?
-  var sentAt = 0
-  if settings.showTokens != false { try counter.load() }
 
-  func tick() throws {
-    let now = Int(Date().timeIntervalSince1970)
-    let applications = NSRunningApplication.runningApplications(
-      withBundleIdentifier: "com.openai.codex"
-    )
-    let desktop = !applications.isEmpty
-    let launch = applications.compactMap { $0.launchDate }.min().map {
-      Int($0.timeIntervalSince1970)
-    }
-    if settings.showTokens != false && mode == "--run" {
-      try counter.refresh(now: now, fetch: AccountUsage.read)
-    }
-    let total = counter.snapshot?.total ?? 0
-    let usage = settings.showTokens == false ? "disabled" : counter.source
-    var agents = try db.sessions(now: now, settings: settings, desktopLaunch: launch)
-    let local = agents.count
-    let children = agents.filter(\.child).count
-    let keys =
-      settings.cloud == true
-      ? cloud.identifiers(now: now, wait: mode != "--run", localActive: !agents.isEmpty) : []
-    if settings.cloud == true && mode == "--run" && cloud.pending { return }
-    let report = keys.map { String($0.count) } ?? "unavailable"
-    let dates = try cloudStarts.resolve(keys ?? [], now: now, save: mode == "--run")
-    for date in dates {
-      agents.append(
-        Agent(model: "", effort: "", action: "Working in the cloud", start: date, updated: now))
-    }
-    let policy = settings.forDesktop(running: desktop, hasWork: !agents.isEmpty)
-    let presence = tracker.update(agents, settings: policy, now: now, total: total)
-    let packet = try JSONSerialization.data(
-      withJSONObject: presence?.payload ?? [:], options: [.sortedKeys])
-    if mode != "--run" {
-      print(
-        "desktop=\(desktop) active=\(agents.count) local=\(local) cloud=\(report) children=\(children) tokens=\(total) source=\(usage)"
-      )
-      print(String(decoding: packet, as: UTF8.self))
-      if mode == "--check" {
+  func notice(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+  }
+
+  func reason(_ error: Error) -> String {
+    if let rpc = error as? RPCError { return "discord-\(rpc)" }
+    if let invalid = error as? Settings.Invalid { return "config-\(invalid.rawValue)" }
+    if error is DecodingError { return "config-format" }
+    if error is DatabaseError { return "local-database" }
+    return "settings-or-storage"
+  }
+
+  @MainActor
+  func serve(folder: URL) -> Never {
+    let epoch = ContinuousClock.now
+    let status = StatusWriter(folder: folder)
+    var runtime: Runtime?
+    var publication = Publication()
+    var retry = 5
+    while true {
+      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.001))
+      let elapsed = Int(epoch.duration(to: .now).components.seconds)
+      var delay = 5
+      autoreleasepool {
         do {
-          _ = try DiscordIPC.connect(appID: settings.appID)
-          print("Discord READY")
+          if runtime == nil {
+            try PrivateFiles.prepare(folder)
+            status.secureExistingFiles()
+            runtime = try load(folder)
+          }
+          guard let runtime else { return }
+          let preview = try runtime.read(elapsed: elapsed, preview: false)
+          let summary = try publication.send(preview, settings: runtime.settings, elapsed: elapsed)
+          status.update(summary, elapsed: elapsed)
+          retry = 5
         } catch {
-          FileHandle.standardError.write(
-            Data("Discord handshake failed. Open Discord and retry.\n".utf8))
-          exit(69)
+          let code = reason(error)
+          if error is RPCError {
+            publication = Publication()
+          } else {
+            // Clear stale activity on local failures, independently of status I/O.
+            publication.clear()
+          }
+          status.update("retrying \(code)", elapsed: elapsed)
+          delay = retry
+          retry = min(60, retry * 2)
         }
       }
-      return
+      Thread.sleep(forTimeInterval: TimeInterval(delay))
     }
-    if presence == nil && rpc == nil {
-      if previous == nil {
-        try Data("\(now) idle\n".utf8).write(
-          to: Settings.directory.appendingPathComponent("status"), options: .atomic)
-        previous = packet
-      }
-      return
-    }
-    let interval = settings.refreshInterval(active: !agents.isEmpty)
-    guard previous != packet || now - sentAt >= interval else { return }
-    if rpc == nil { rpc = try DiscordIPC.connect(appID: settings.appID) }
-    try rpc?.set(presence)
-    previous = packet
-    sentAt = now
-    let status =
-      presence == nil
-      ? "idle"
-      : "desktop=\(desktop) active=\(agents.count) local=\(local) cloud=\(report) children=\(children) tokens=\(total) source=\(usage) "
-        + (rpc?.acknowledged ?? "")
-    try Data("\(now) \(status)\n".utf8).write(
-      to: Settings.directory.appendingPathComponent("status"), options: .atomic)
-    if presence == nil { rpc = nil }
   }
 
-  if mode == "--run" {
-    try FileManager.default.createDirectory(
-      at: Settings.directory, withIntermediateDirectories: true)
-    while true {
-      do {
-        // Let AppKit refresh its running-app cache between polls.
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.001))
-        try autoreleasepool { try tick() }
-        Thread.sleep(forTimeInterval: 5)
-      } catch {
-        // Drop the transport and cached acknowledgement so a new Discord instance gets the full card.
-        rpc = nil
-        previous = nil
-        let reason = (error as? RPCError).map { String(describing: $0) } ?? "local data unavailable"
-        try Data("retrying: \(reason)\n".utf8).write(
-          to: Settings.directory.appendingPathComponent("status"), options: .atomic)
-        Thread.sleep(forTimeInterval: 10)
-      }
+  MainActor.assumeIsolated {
+    let mode = CommandLine.arguments.dropFirst().first ?? "--run"
+    guard ["--run", "--status", "--check"].contains(mode) else {
+      print("Usage: CodexPresence [--status | --check | --run]")
+      exit(64)
     }
-  } else {
-    try tick()
+    signal(SIGPIPE, SIG_IGN)
+    let folder = Settings.directory
+    if mode == "--run" {
+      umask(0o077)
+      serve(folder: folder)
+    }
+    do {
+      let runtime = try load(folder)
+      let preview = try runtime.read(elapsed: 0, preview: true)
+      print(preview.summary)
+      print(String(decoding: try preview.packet, as: UTF8.self))
+      if preview.partial { exit(75) }
+      if mode == "--check" {
+        _ = try DiscordIPC.connect(appID: runtime.settings.appID)
+        print("Discord READY")
+      }
+    } catch {
+      notice("Codex Presence unavailable (\(reason(error))). Check local settings and data.")
+      exit(error is RPCError ? 69 : 78)
+    }
   }
 #endif

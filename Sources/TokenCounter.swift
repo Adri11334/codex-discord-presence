@@ -32,6 +32,9 @@ struct TokenCounter {
   private(set) var source = "unavailable"
   private var nextRead = 0
   private var retry = 60
+  private(set) var pendingSave = false
+  var needsInitialLoad: Bool { snapshot == nil && activeScope == nil }
+  func due(at elapsed: Int) -> Bool { elapsed >= nextRead }
   private var activeScope: String?
   static let lifetimeSeconds = 6 * 3600
 
@@ -56,6 +59,7 @@ struct TokenCounter {
   mutating func discard() {
     snapshot = nil
     activeScope = nil
+    pendingSave = false
     source = "unavailable"
     nextRead = 0
     retry = 60
@@ -69,15 +73,20 @@ struct TokenCounter {
     return snapshot.total
   }
 
-  mutating func refresh(now: Int, elapsed: Int? = nil, scope: String = "",
-    fetch: () throws -> Int) throws {
+  mutating func refresh(
+    now: Int, elapsed: Int? = nil, scope: String = "",
+    confirm: () throws -> Void = {}, fetch: () throws -> Int
+  ) throws {
     let clock = elapsed ?? now
     if activeScope != scope {
       if snapshot?.scope != scope { discard() }
       activeScope = scope
       nextRead = 0
     }
-    guard clock >= nextRead else { return }
+    guard clock >= nextRead else {
+      if pendingSave, let snapshot { try persist(snapshot) }
+      return
+    }
     let total: Int
     do {
       total = try fetch()
@@ -88,12 +97,24 @@ struct TokenCounter {
       source = snapshot == nil ? "unavailable" : "cached"
       return
     }
+    try confirm()
     retry = 60
     nextRead = clock + Self.lifetimeSeconds
     let fresh = Snapshot(total: total, fetchedAt: now, scope: scope)
     snapshot = fresh
     source = "account"
-    try PrivateFiles.save(JSONEncoder().encode(fresh), to: cache)
+    try persist(fresh)
+  }
+
+  private mutating func persist(_ snapshot: Snapshot) throws {
+    let encoded = try JSONEncoder().encode(snapshot)
+    do {
+      try PrivateFiles.save(encoded, to: cache)
+      pendingSave = false
+    } catch PrivateFiles.Failure.unavailable {
+      // Retain a confirmed result in memory. Retry disk I/O without a second usage request.
+      pendingSave = true
+    }
   }
 
   static func lifetime(_ reply: Data) throws -> Int {
@@ -112,65 +133,3 @@ struct TokenCounter {
     return value.result.summary.lifetimeTokens
   }
 }
-
-#if os(macOS)
-  import Darwin
-
-  enum AccountUsage {
-    static func read() throws -> Int {
-      let cli =
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
-      let task = Process()
-      let input = Pipe()
-      let output = Pipe()
-      task.executableURL = URL(fileURLWithPath: cli)
-      task.arguments = ["app-server"]
-      task.currentDirectoryURL = Settings.home
-      task.standardInput = input
-      task.standardOutput = output
-      task.standardError = FileHandle.nullDevice
-      try task.run()
-      defer {
-        input.fileHandleForWriting.closeFile()
-        output.fileHandleForReading.closeFile()
-        if task.isRunning { task.terminate() }
-        task.waitUntilExit()
-      }
-      let deadline = ProcessInfo.processInfo.systemUptime + 12
-      var buffer = Data()
-      func send(_ line: String) throws {
-        try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
-      }
-      func response(_ id: Int) throws -> Data {
-        let fd = output.fileHandleForReading.fileDescriptor
-        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        while ProcessInfo.processInfo.systemUptime < deadline && buffer.count < 2_000_000 {
-          while let end = buffer.firstIndex(of: 10) {
-            let line = Data(buffer[..<end])
-            buffer.removeSubrange(...end)
-            let object = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-            guard object?["id"] as? Int == id else { continue }
-            guard object?["result"] != nil, object?["error"] == nil else {
-              throw TokenCounter.Failure.invalidReply
-            }
-            return line
-          }
-          let ready = poll(&descriptor, 1, 250)
-          if ready == 0 { continue }
-          guard ready > 0 else { throw TokenCounter.Failure.unavailable }
-          let chunk = output.fileHandleForReading.availableData
-          guard !chunk.isEmpty else { throw TokenCounter.Failure.unavailable }
-          buffer.append(chunk)
-        }
-        throw TokenCounter.Failure.timeout
-      }
-      try send(
-        #"{"method":"initialize","id":1,"params":{"clientInfo":{"name":"codex_presence","title":"Codex Presence","version":"0.1.0"}}}"#
-      )
-      _ = try response(1)
-      try send(#"{"method":"initialized"}"#)
-      try send(#"{"method":"account/usage/read","id":2,"params":{}}"#)
-      return try TokenCounter.lifetime(response(2))
-    }
-  }
-#endif
