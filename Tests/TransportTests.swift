@@ -98,6 +98,79 @@
       }
     }
 
+    func testSilentOrIncompleteFirstClientDoesNotStarveSecond() throws {
+      for partial in [true, false] {
+        try pair { first, silent in
+          try pair { second, responsive in
+            let deadline = Deadline(seconds: 0.6)
+            let ready = frame(#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#)
+            try deadline.write(ready, to: responsive)
+            if partial { try deadline.write(ready.prefix(5), to: silent) }
+            var attempts = [String]()
+            let rpc = try DiscordIPC.negotiate(
+              ["first", "second"], appID: "123", deadline: deadline, validate: { _ in true },
+              open: { path, _ in
+                attempts.append(path)
+                return DiscordIPC(owning: dup(path == "first" ? first : second))
+              })
+            XCTAssertEqual(attempts, ["first", "second"])
+            XCTAssertTrue(try deadline.wait(responsive, POLLIN))
+            XCTAssertFalse(deadline.expired)
+            withExtendedLifetime(rpc) {}
+          }
+        }
+      }
+    }
+
+    func testRepeatedReconnectClosesEveryOwnedDescriptor() throws {
+      for _ in 0..<100 {
+        try pair { client, peer in
+          let deadline = Deadline(seconds: 1)
+          try deadline.write(frame(#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#), to: peer)
+          var accepted = false
+          var closed = [Int32]()
+          try autoreleasepool {
+            _ = try DiscordIPC.negotiate(
+              ["unknown", "trusted"], appID: "123", deadline: deadline,
+              validate: { _ in
+                defer { accepted = true }
+                return accepted
+              },
+              open: { _, _ in
+                let owned = dup(client)
+                XCTAssertGreaterThanOrEqual(owned, 0)
+                closed.append(owned)
+                return DiscordIPC(owning: owned)
+              })
+          }
+          XCTAssertEqual(closed.count, 2)
+          for fd in closed {
+            XCTAssertEqual(fcntl(fd, F_GETFD), -1)
+            XCTAssertEqual(errno, EBADF)
+          }
+        }
+      }
+    }
+
+    func testExplicitRefusalIsNotRetriedAcrossClients() throws {
+      try pair { client, peer in
+        let deadline = Deadline(seconds: 1)
+        try deadline.write(frame(#"{"code":4000}"#, op: 2), to: peer)
+        var opens = 0
+        XCTAssertThrowsError(
+          try DiscordIPC.negotiate(
+            ["first", "second"], appID: "123", deadline: deadline, validate: { _ in true },
+            open: { _, _ in
+              opens += 1
+              return DiscordIPC(owning: dup(client))
+            })
+        ) { error in
+          guard case RPCError.rejected(4000) = error else { return XCTFail("Missing refusal") }
+        }
+        XCTAssertEqual(opens, 1)
+      }
+    }
+
     func testPingNonceAndMalformedReply() throws {
       try pair { client, peer in
         let rpc = DiscordIPC(owning: dup(client))

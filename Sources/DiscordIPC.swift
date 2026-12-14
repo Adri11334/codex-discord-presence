@@ -22,7 +22,7 @@
         [NSTemporaryDirectory()]
         + ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"].compactMap { vars[$0] } + ["/tmp"]
       var tried = Set<String>()
-      var last = RPCError.unavailable
+      var candidates = [String]()
       for dir in paths where dir.hasPrefix("/") {
         for number in 0..<10 {
           guard !deadline.expired else { throw RPCError.timeout }
@@ -31,15 +31,31 @@
           guard tried.insert(path).inserted, lstat(path, &info) == 0,
             info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFSOCK
           else { continue }
-          do {
-            let client = try open(path, deadline: deadline)
-            try client.handshake(appID: appID, deadline: deadline, validate: ClientTrust.discord)
-            return client
-          } catch RPCError.rejected(let code) {
-            throw RPCError.rejected(code)
-          } catch let error as RPCError {
-            last = error  // Discard the failed candidate and try the next one within the budget.
-          }
+          candidates.append(path)
+        }
+      }
+      return try negotiate(
+        candidates, appID: appID, deadline: deadline, validate: ClientTrust.discord, open: open)
+    }
+
+    static func negotiate(
+      _ candidates: [String], appID: String, deadline: Deadline,
+      validate: (Int32) -> Bool, open: (String, Deadline) throws -> DiscordIPC
+    ) throws -> DiscordIPC {
+      var last = RPCError.unavailable
+      for (index, path) in candidates.enumerated() {
+        guard !deadline.expired else { throw RPCError.timeout }
+        // A silent socket must leave time for a later client within the same overall deadline.
+        let remaining = candidates.count - index
+        let share = remaining == 1 ? deadline : deadline.slice(min(1, deadline.remaining / 2))
+        do {
+          let client = try open(path, share)
+          try client.handshake(appID: appID, deadline: share, validate: validate)
+          return client
+        } catch RPCError.rejected(let code) {
+          throw RPCError.rejected(code)
+        } catch let error as RPCError {
+          last = error
         }
       }
       throw last
