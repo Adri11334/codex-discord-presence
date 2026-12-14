@@ -1,11 +1,25 @@
 #if os(macOS)
   import Foundation
 
+  protocol ActivityConnection: AnyObject {
+    var acknowledged: String { get }
+    func set(_ presence: Presence?, deadline: Deadline) throws
+  }
+
+  extension DiscordIPC: ActivityConnection {}
+
   struct Publication {
-    private var rpc: DiscordIPC?
+    private let connect: (String, Deadline) throws -> any ActivityConnection
+    private var rpc: (any ActivityConnection)?
     private var previous: Data?
     private var sentAt = 0
     private var acknowledgedAt: Int?
+    init(
+      connect: @escaping (String, Deadline) throws -> any ActivityConnection = {
+        try DiscordIPC.connect(appID: $0, deadline: $1)
+      }
+    ) { self.connect = connect }
+
     mutating func clear() {
       rpc = nil
       previous = nil
@@ -20,7 +34,7 @@
       }
       if previous != packet || elapsed - sentAt >= interval {
         let deadline = Deadline(seconds: 4)
-        if rpc == nil { rpc = try DiscordIPC.connect(appID: settings.appID, deadline: deadline) }
+        if rpc == nil { rpc = try connect(settings.appID, deadline) }
         try rpc?.set(preview.card, deadline: deadline)
         previous = packet
         sentAt = elapsed
@@ -35,11 +49,20 @@
 
   final class StatusWriter {
     private let folder: URL
+    private let save: (Data, URL) throws -> Void
+    private let report: (String) -> Void
     private var previous = ""
     private var last = -60
     private var storageError = false
     private var warning = false
-    init(folder: URL) { self.folder = folder }
+    init(
+      folder: URL, save: @escaping (Data, URL) throws -> Void = PrivateFiles.save,
+      report: @escaping (String) -> Void = notice
+    ) {
+      self.folder = folder
+      self.save = save
+      self.report = report
+    }
 
     func secureExistingFiles() {
       warning = false
@@ -58,16 +81,65 @@
       let now = Int(Date().timeIntervalSince1970)
       do {
         let suffix = warning ? " permissions=check" : ""
-        try PrivateFiles.save(
+        try save(
           Data("\(now) pid=\(getpid()) \(summary)\(suffix)\n".utf8),
-          to: folder.appendingPathComponent("status"))
+          folder.appendingPathComponent("status"))
         previous = summary
         last = elapsed
         storageError = false
       } catch {
-        if !storageError { notice("Status unavailable. Check storage and directory permissions.") }
+        if !storageError { report("Status unavailable. Check storage and directory permissions.") }
         storageError = true
         // Retry on the next cycle without losing the live Discord connection.
+      }
+    }
+  }
+
+  @MainActor
+  struct ServiceCycle {
+    let folder: URL
+    private let status: StatusWriter
+    private let create: @MainActor (URL) throws -> Runtime
+    private var runtime: Runtime?
+    private var publication: Publication
+    private var retry = 5
+
+    init(
+      folder: URL, status: StatusWriter? = nil, publication: Publication = Publication(),
+      create: @escaping @MainActor (URL) throws -> Runtime = { try load($0) }
+    ) {
+      self.folder = folder
+      self.status = status ?? StatusWriter(folder: folder)
+      self.publication = publication
+      self.create = create
+    }
+
+    mutating func clear() {
+      runtime?.interrupt()
+      publication.clear()
+    }
+
+    mutating func tick(elapsed: Int) -> Int {
+      do {
+        if runtime == nil {
+          try PrivateFiles.prepare(folder)
+          status.secureExistingFiles()
+          runtime = try create(folder)
+        }
+        guard let runtime else { throw DatabaseError.unavailable }
+        let preview = try runtime.read(elapsed: elapsed, preview: false)
+        guard !ChildSlots.shared.stopping else { return 0 }
+        let summary = try publication.send(preview, settings: runtime.settings, elapsed: elapsed)
+        status.update(summary, elapsed: elapsed)
+        retry = 5
+        return retry
+      } catch {
+        clear()
+        status.update("retrying \(reason(error))", elapsed: elapsed)
+        if error is Settings.Invalid || error is DecodingError { return 60 }
+        let delay = retry
+        retry = min(60, retry * 2)
+        return delay
       }
     }
   }

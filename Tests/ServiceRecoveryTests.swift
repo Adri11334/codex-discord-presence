@@ -6,6 +6,111 @@
 
   @testable import CodexPresence
 
+  private final class TestConnection: ActivityConnection {
+    let acknowledged = "detailsConfirmed=true"
+    var disconnect = false
+    var sends = [Bool]()
+    func set(_ presence: Presence?, deadline: Deadline) throws {
+      if disconnect { throw RPCError.disconnected }
+      sends.append(presence != nil)
+    }
+  }
+
+  extension ReaderRecoveryTests {
+    @MainActor
+    func testRealCycleSeparatesDiskFailureClientLossAndPartialRead() async throws {
+      seed(state, "UPDATE threads SET updated_at=unixepoch()")
+      let settings = Settings(showTokens: false, cloud: false)
+      let runtime = try Runtime(root: root, folder: root, settings: settings)
+      let channel = TestConnection()
+      var attempts = 0
+      var full = true
+      var reports = 0
+      var statuses = [String]()
+      let status = StatusWriter(
+        folder: root,
+        save: { data, _ in
+          if full { throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)) }
+          statuses.append(String(decoding: data, as: UTF8.self))
+        }, report: { _ in reports += 1 })
+      let publication = Publication { _, _ in
+        attempts += 1
+        return channel
+      }
+      var cycle = ServiceCycle(folder: root, status: status, publication: publication) { _ in
+        runtime
+      }
+      XCTAssertEqual(cycle.tick(elapsed: 0), 5)
+      XCTAssertEqual(cycle.tick(elapsed: 5), 5)
+      XCTAssertEqual(reports, 1)
+      XCTAssertTrue(statuses.isEmpty)
+      full = false
+      XCTAssertEqual(cycle.tick(elapsed: 10), 5)
+      XCTAssertTrue(try XCTUnwrap(statuses.last).contains("detailsConfirmed=true"))
+      XCTAssertEqual(attempts, 1)
+      XCTAssertEqual(channel.sends, [true])
+      channel.disconnect = true
+      XCTAssertEqual(cycle.tick(elapsed: 45), 5)
+      XCTAssertTrue(try XCTUnwrap(statuses.last).contains("retrying discord-disconnected"))
+      XCTAssertEqual(cycle.tick(elapsed: 50), 10)
+      channel.disconnect = false
+      XCTAssertEqual(cycle.tick(elapsed: 60), 5)
+      XCTAssertEqual(attempts, 3)
+      XCTAssertEqual(channel.sends, [true, true])
+      runtime.db.cycleBudget = 0
+      XCTAssertEqual(cycle.tick(elapsed: 65), 5)
+      XCTAssertTrue(try XCTUnwrap(statuses.last).contains("partial local-budget"))
+      XCTAssertEqual(channel.sends.last, false)
+      runtime.db.cycleBudget = 2
+      XCTAssertEqual(cycle.tick(elapsed: 70), 5)
+      XCTAssertEqual(channel.sends.last, true)
+      XCTAssertEqual(attempts, 4)
+      full = true
+      XCTAssertEqual(cycle.tick(elapsed: 120), 5)
+      XCTAssertEqual(reports, 2)
+      XCTAssertEqual(attempts, 4)
+      cycle.clear()
+    }
+
+    @MainActor
+    func testInvalidConfigurationCannotReachClientBeforeRepair() async throws {
+      seed(state, "UPDATE threads SET updated_at=unixepoch()")
+      let file = root.appendingPathComponent("config.json")
+      try PrivateFiles.save(Data(#"{"showToken":true}"#.utf8), to: file)
+      let channel = TestConnection()
+      var cycle = ServiceCycle(folder: root, publication: Publication { _, _ in channel }) { url in
+        try Runtime(root: url, folder: url, settings: Settings.load(at: url))
+      }
+      XCTAssertEqual(cycle.tick(elapsed: 0), 60)
+      XCTAssertTrue(channel.sends.isEmpty)
+      try PrivateFiles.save(Data(#"{"showTokens":false,"cloud":false}"#.utf8), to: file)
+      XCTAssertEqual(cycle.tick(elapsed: 60), 5)
+      XCTAssertEqual(channel.sends, [true])
+    }
+  }
+
+  extension ResilienceTests {
+    func testFullDiskDoesNotTriggerRepeatUsageRequest() throws {
+      let full = OSAllocatedUnfairLock(initialState: true)
+      let path = directory.appendingPathComponent("counter")
+      var counter = TokenCounter(cache: path) { bytes, url in
+        if full.withLock({ $0 }) { throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)) }
+        try PrivateFiles.save(bytes, to: url)
+      }
+      try counter.refresh(now: 10, scope: "A") { 11_000_000_000 }
+      XCTAssertTrue(counter.pendingSave)
+      XCTAssertNil(try PrivateFiles.read(path))
+      XCTAssertEqual(counter.verifiedTotal(for: "A", now: 11), 11_000_000_000)
+      full.withLock { $0 = false }
+      try counter.refresh(now: 12, scope: "A") {
+        XCTFail("The confirmed value should be reused")
+        return 0
+      }
+      XCTAssertFalse(counter.pendingSave)
+      XCTAssertNotNil(try PrivateFiles.read(path))
+    }
+  }
+
   extension TransportTests {
     func testStopInterruptsAWaitingChildAndRefusesNewProbes() throws {
       for terminal in [false, true] {

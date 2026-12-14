@@ -28,6 +28,7 @@ struct TokenCounter {
 
   enum Failure: Error { case unavailable, invalidReply, timeout, unsupported }
   private let cache: URL
+  private let save: @Sendable (Data, URL) throws -> Void
   private(set) var snapshot: Snapshot?
   private(set) var source = "unavailable"
   private var nextRead = 0
@@ -38,8 +39,12 @@ struct TokenCounter {
   private var activeScope: String?
   static let lifetimeSeconds = 6 * 3600
 
-  init(cache: URL = Settings.directory.appendingPathComponent("account-usage-v2.json")) {
+  init(
+    cache: URL = Settings.directory.appendingPathComponent("account-usage-v2.json"),
+    save: @escaping @Sendable (Data, URL) throws -> Void = { try PrivateFiles.save($0, to: $1) }
+  ) {
     self.cache = cache
+    self.save = save
   }
 
   mutating func load() throws {
@@ -116,9 +121,9 @@ struct TokenCounter {
   private mutating func persist(_ snapshot: Snapshot) throws {
     let encoded = try JSONEncoder().encode(snapshot)
     do {
-      try PrivateFiles.save(encoded, to: cache)
+      try save(encoded, cache)
       pendingSave = false
-    } catch PrivateFiles.Failure.unavailable {
+    } catch {
       // Retain a confirmed result in memory. Retry disk I/O without a second usage request.
       pendingSave = true
     }

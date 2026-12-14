@@ -42,45 +42,14 @@ import Foundation
     }
     defer { for source in signals { source.cancel() } }
     let epoch = ContinuousClock.now
-    let status = StatusWriter(folder: folder)
-    var runtime: Runtime?
-    var publication = Publication()
-    var retry = 5
+    var cycle = ServiceCycle(folder: folder)
     while !slots.stopping {
       RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.001))
       let elapsed = Int(epoch.duration(to: .now).components.seconds)
-      var delay = 5
-      autoreleasepool {
-        do {
-          if runtime == nil {
-            try PrivateFiles.prepare(folder)
-            status.secureExistingFiles()
-            runtime = try load(folder)
-          }
-          guard let runtime else { return }
-          let preview = try runtime.read(elapsed: elapsed, preview: false)
-          guard !slots.stopping else { return }
-          let summary = try publication.send(preview, settings: runtime.settings, elapsed: elapsed)
-          status.update(summary, elapsed: elapsed)
-          retry = 5
-        } catch {
-          runtime?.interrupt()
-          let code = reason(error)
-          if error is RPCError {
-            publication = Publication()
-          } else {
-            // Clear stale activity on local failures, independently of status I/O.
-            publication.clear()
-          }
-          status.update("retrying \(code)", elapsed: elapsed)
-          delay = retry
-          retry = min(60, retry * 2)
-        }
-      }
+      let delay = autoreleasepool { cycle.tick(elapsed: elapsed) }
       if wake.wait(timeout: .now() + Double(delay)) == .success { break }
     }
-    runtime?.interrupt()
-    publication.clear()
+    cycle.clear()
     let drain = Deadline(seconds: 1)
     while slots.active > 0 && !drain.expired { usleep(10_000) }
   }
