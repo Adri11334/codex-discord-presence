@@ -127,13 +127,26 @@
     private var counter = TokenCounter()
     private var last: AccountUsage.Sample?
     private var next = 0
-    private var wasVisible = false
+    private var visibleSince: Int?
     var cacheDegraded: Bool { counter.pendingSave }
     private var retry = 60
     private(set) var source = "unavailable"
 
     func poll(root: URL, key: SymmetricKey, elapsed: Int, now: Int, visible: Bool) -> Int {
-      if let result = probe.take() {
+      let total = accept(probe.take(), elapsed: elapsed, now: now, visible: visible)
+      if elapsed >= next, visible || last == nil || counter.due(at: elapsed) {
+        let candidate = counter
+        probe.start {
+          try AccountUsage.read(root: root, key: key, counter: candidate, elapsed: elapsed)
+        }
+      }
+      return total
+    }
+
+    func accept(
+      _ result: Result<AccountUsage.Sample, Error>?, elapsed: Int, now: Int, visible: Bool
+    ) -> Int {
+      if let result {
         switch result {
         case .success(let sample):
           counter = sample.counter
@@ -146,17 +159,11 @@
           retry = min(900, retry * 2)
         }
       }
-      if visible && !wasVisible && last != nil {
-        // A newly visible session must not inherit an earlier identity check.
-        last = nil
+      visibleSince = visible ? (visibleSince ?? elapsed) : nil
+      // Check the probe's start time even when its reply arrives after the card reappears.
+      if let visibleSince, let last, last.checked < visibleSince {
+        self.last = nil
         next = elapsed
-      }
-      wasVisible = visible
-      if elapsed >= next, visible || last == nil || counter.due(at: elapsed) {
-        let candidate = counter
-        probe.start {
-          try AccountUsage.read(root: root, key: key, counter: candidate, elapsed: elapsed)
-        }
       }
       guard let last, elapsed >= last.checked, elapsed - last.checked < 45,
         let total = counter.verifiedTotal(for: last.scope, now: now)

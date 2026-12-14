@@ -42,6 +42,31 @@
       XCTAssertThrowsError(try AccountUsage.scope(missing, root: root, key: key))
     }
 
+    func testDelayedCheckCannotAuthorizeANewCard() throws {
+      let monitor = AccountMonitor()
+      var counter = TokenCounter(cache: root.appendingPathComponent("account"))
+      try counter.refresh(now: 100, scope: "A") { 11_000_000_000 }
+      let hidden = AccountUsage.Sample(counter: counter, scope: "A", checked: 1)
+      XCTAssertEqual(monitor.accept(nil, elapsed: 1, now: 100, visible: false), 0)
+      XCTAssertEqual(monitor.accept(nil, elapsed: 6, now: 105, visible: true), 0)
+      let stale = monitor.accept(.success(hidden), elapsed: 11, now: 110, visible: true)
+      XCTAssertEqual(stale, 0)
+      XCTAssertNil(TokenCounter.badge(stale))
+      let payload = Presence(
+        details: "Thinking", model: "Codex", start: 100, tokens: stale, type: .watching
+      ).payload
+      let assets = try XCTUnwrap(payload["assets"] as? [String: String])
+      XCTAssertNil(assets["small_text"])
+      XCTAssertNil(assets["small_image"])
+      let current = AccountUsage.Sample(counter: counter, scope: "A", checked: 11)
+      XCTAssertEqual(
+        monitor.accept(.success(current), elapsed: 16, now: 115, visible: true), 11_000_000_000)
+      XCTAssertEqual(monitor.accept(nil, elapsed: 56, now: 155, visible: true), 0)
+      let failed = monitor.accept(
+        .failure(TokenCounter.Failure.timeout), elapsed: 61, now: 160, visible: true)
+      XCTAssertEqual(failed, 0)
+    }
+
     func testHandshakeValidatesBeforeSending() throws {
       try pair { client, peer in
         let rpc = DiscordIPC(owning: dup(client))
