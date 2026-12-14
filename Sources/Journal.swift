@@ -1,4 +1,5 @@
 #if os(macOS)
+  import CryptoKit
   import Darwin
   import Foundation
 
@@ -18,6 +19,12 @@
       var running: Bool { payload.type == "task_started" }
     }
 
+    private struct Witness {
+      let start: Int64
+      let count: Int
+      let digest: Data
+    }
+
     private struct Cursor {
       let device: dev_t
       let inode: ino_t
@@ -25,8 +32,11 @@
       let scannedDeep: Bool
       let modified: timespec
       let changed: timespec
-      let position: Int64
+      // Nil means the beginning of this partial line is outside the scan window.
+      let position: Int64?
       let event: Event?
+      let proof: Witness?
+      let tail: Witness
 
       func unchanged(_ f: stat) -> Bool {
         size == f.st_size && modified.tv_sec == f.st_mtimespec.tv_sec
@@ -36,6 +46,8 @@
     }
 
     private let root: URL
+    private let key = SymmetricKey(size: .bits256)
+    private let witnessLength = 128
     private static func canonical(_ path: String) -> String? {
       guard let result = realpath(path, nil) else { return nil }
       defer { free(result) }
@@ -44,6 +56,7 @@
     private var offsets = [String: Cursor]()
     private(set) var bytesRead = 0
     var limit = 32 * 1024 * 1024
+    var deadline = TimeInterval.infinity
     init(root: URL) {
       self.root = root.resolvingSymlinksInPath().standardizedFileURL
     }
@@ -51,21 +64,64 @@
     func prune(_ ids: Set<String>) { offsets = offsets.filter { ids.contains($0.key) } }
 
     static func latest(in bytes: Data) -> Event? {
+      try? latestLine(in: bytes, deadline: .infinity)?.event
+    }
+
+    private static func latestLine(in bytes: Data, deadline: TimeInterval) throws
+      -> (event: Event, range: Range<Int>)?
+    {
       let decoder = JSONDecoder()
       let marker = Data("event_msg".utf8)
       var end = bytes.lastIndex(of: 10) ?? bytes.startIndex
+      var remaining = 0
       while end > bytes.startIndex {
+        if remaining == 0 {
+          guard ProcessInfo.processInfo.systemUptime < deadline else { throw DatabaseError.budget }
+          remaining = 256
+        }
+        remaining -= 1
         let start = bytes[..<end].lastIndex(of: 10).map { $0 + 1 } ?? bytes.startIndex
         defer { end = start > bytes.startIndex ? start - 1 : bytes.startIndex }
-        guard bytes.range(of: marker, in: start..<end) != nil,
+        guard bytes.range(of: marker, in: start..<end) != nil || bytes[start..<end].contains(92),
           let event = try? decoder.decode(Event.self, from: bytes[start..<end]),
           event.type == "event_msg", event.ordinal >= 0,
           ["task_started", "task_complete", "turn_aborted", "task_failed"].contains(
             event.payload.type)
         else { continue }
-        return event
+        let token = event.payload.turnID.flatMap {
+          $0.utf8.count == 36 && UUID(uuidString: $0) != nil ? $0 : nil
+        }
+        let payload = Event.Payload(type: event.payload.type, turnID: token)
+        return (Event(type: event.type, ordinal: event.ordinal, payload: payload), start..<end)
       }
       return nil
+    }
+
+    private func witness(_ data: Data, at start: Int64) -> Witness {
+      let code = HMAC<SHA256>.authenticationCode(for: data, using: key)
+      return Witness(start: start, count: data.count, digest: Data(code))
+    }
+
+    private func block(_ file: FileHandle, from start: Int64, count: Int) throws -> Data {
+      guard count > 0 else { return Data() }
+      guard count <= limit - bytesRead, ProcessInfo.processInfo.systemUptime < deadline else {
+        throw DatabaseError.budget
+      }
+      try file.seek(toOffset: UInt64(start))
+      guard let data = try file.read(upToCount: count) else { throw DatabaseError.changed }
+      bytesRead += data.count
+      guard data.count == count else { throw DatabaseError.changed }
+      return data
+    }
+
+    private func checkedTail(_ old: Cursor, file: FileHandle) throws -> Data? {
+      let tail = try block(file, from: old.tail.start, count: old.tail.count)
+      guard witness(tail, at: old.tail.start).digest == old.tail.digest else { return nil }
+      if let proof = old.proof {
+        let data = try block(file, from: proof.start, count: proof.count)
+        guard witness(data, at: proof.start).digest == proof.digest else { return nil }
+      }
+      return tail
     }
 
     func read(id: String, path: String, deep: Bool) throws -> Event? {
@@ -92,28 +148,64 @@
         return sameFile && (!deep || $0.scannedDeep || $0.event != nil) ? $0 : nil
       }
       if let old, old.unchanged(f) { return old.event }
-      let previous = old.flatMap { $0.size < f.st_size ? $0 : nil }
+      let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
       let window: Int64 = deep ? 16 * 1024 * 1024 : 256 * 1024
       let floor = max(0, f.st_size - window)
-      var position = max(floor, previous?.position ?? 0)
-      var event = previous.flatMap { $0.position >= floor ? $0.event : nil }
-      let count = Int(f.st_size - position)
-      guard count <= limit - bytesRead else { throw DatabaseError.budget }
-      if count > 0 {
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        try file.seek(toOffset: UInt64(position))
-        guard let data = try file.read(upToCount: count), data.count == count else {
-          throw DatabaseError.changed
+      var start = floor
+      var position: Int64?
+      var event: Event?
+      var proof: Witness?
+      var prefix = Data()
+      if let old, old.size >= floor, old.size < f.st_size,
+        let verified = try checkedTail(old, file: file)
+      {
+        start = old.size
+        prefix = verified
+        position = old.position.flatMap { $0 >= floor ? $0 : nil }
+        if let prior = old.proof, prior.start >= floor {
+          event = old.event
+          proof = prior
         }
-        bytesRead += data.count
-        if let newline = data.lastIndex(of: 10) {
-          event = Self.latest(in: data) ?? event
-          position += Int64(newline + 1)
-        }
+      } else if floor == 0 {
+        position = 0
+      } else if try block(file, from: floor - 1, count: 1).first == 10 {
+        position = floor
       }
-      offsets[id] = Cursor(
+
+      let delta = try block(file, from: start, count: Int(f.st_size - start))
+      var tail = Data(prefix.suffix(max(0, witnessLength - delta.count)))
+      tail.append(delta.suffix(witnessLength))
+      if let newline = delta.lastIndex(of: 10) {
+        let lines: Data
+        let offset: Int64
+        if let position {
+          // Revisit a pending line only once its delimiter arrives.
+          let pending = try block(file, from: position, count: Int(start - position))
+          lines = pending.isEmpty ? delta : pending + delta
+          offset = position
+        } else {
+          // Discard a line that began outside the bounded window, including any JSON suffix.
+          let skip = (delta.firstIndex(of: 10) ?? newline) + 1
+          lines = delta[skip...]
+          offset = start
+        }
+        if let latest = try Self.latestLine(in: lines, deadline: deadline) {
+          event = latest.event
+          let signal = Data(latest.event.payload.type.utf8)
+          let marker = lines.range(of: signal, in: latest.range)?.lowerBound
+          let index = max(latest.range.lowerBound, (marker ?? latest.range.lowerBound) - 32)
+          proof = witness(
+            lines[index..<latest.range.upperBound].prefix(witnessLength), at: offset + Int64(index))
+        }
+        position = start + Int64(newline + 1)
+      }
+      var final = stat()
+      let cursor = Cursor(
         device: f.st_dev, inode: f.st_ino, size: f.st_size, scannedDeep: deep,
-        modified: f.st_mtimespec, changed: f.st_ctimespec, position: position, event: event)
+        modified: f.st_mtimespec, changed: f.st_ctimespec, position: position, event: event,
+        proof: proof, tail: witness(tail, at: f.st_size - Int64(tail.count)))
+      guard fstat(fd, &final) == 0, cursor.unchanged(final) else { throw DatabaseError.changed }
+      offsets[id] = cursor
       return event
     }
   }

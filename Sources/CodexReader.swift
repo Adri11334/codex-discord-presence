@@ -34,6 +34,7 @@ extension Settings {
       let deadline = ProcessInfo.processInfo.systemUptime + cycleBudget
       activity.journal.begin()
       activity.journal.limit = byteBudget
+      activity.journal.deadline = deadline
       partial = false
       statements = 0
       var result = [Agent]()
