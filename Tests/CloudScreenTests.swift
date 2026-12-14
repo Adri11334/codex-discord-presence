@@ -1,0 +1,79 @@
+import Foundation
+import XCTest
+
+@testable import CodexPresence
+
+final class CloudScreenTests: XCTestCase {
+  private let first = "\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking"
+  private let second = "\u{1B}[8;5H☁️ B\u{1B}[9;3HWorking"
+
+  func testLocalReplacementCannotRenewCloudWork() {
+    let local = "\u{1B}[3;5H● Local\u{1B}[4;3HWorking"
+    XCTAssertNil(CloudRows.visible(local))
+    XCTAssertNil(CloudRows.visible(first + local))
+    XCTAssertEqual(CloudRows.visible(first + second + local), ["B"])
+    let sample = CloudPolicy.labels(Data((first + local).utf8))
+    var cache = CloudSnapshot()
+    cache.record(["A"], now: 0)
+    cache.record(sample, now: 140)
+    XCTAssertNil(cache.current(now: 151))
+  }
+
+  func testReplacementOrClearingAtTheIconColumn() {
+    let cloud = "\u{1B}[3;5H○\u{1B}[3;7H☁️\u{1B}[3;9HAlpha\u{1B}[4;3HWorking"
+    XCTAssertEqual(CloudRows.visible(cloud), ["Alpha"])
+    for erase in ["[3;7H  ", "[3;5H\u{1B}[K", "[3;7H\u{1B}[2K", "[3;4H● Local"] {
+      XCTAssertNil(CloudRows.visible(cloud + "\u{1B}" + erase))
+    }
+    XCTAssertNil(CloudRows.visible(cloud + "\u{1B}[3;9HBeta"))
+    XCTAssertEqual(CloudRows.visible(cloud + "\u{1B}[3;9HBeta\u{1B}[4;3HWorking"), ["Beta"])
+    XCTAssertNil(CloudRows.visible(cloud + "\u{1B}[4;3H"))
+    XCTAssertNil(CloudRows.visible(cloud + "\u{1B}[4;3H\u{1B}[2K"))
+  }
+
+  func testPositionedFragmentsAndStyles() {
+    let label = "\u{1B}[3;7H☁️\u{1B}[3;9HAl\u{1B}[3;11Hpha"
+    XCTAssertEqual(CloudRows.visible(label + "\u{1B}[4;3HWork\u{1B}[4;7Hing"), ["Alpha"])
+    XCTAssertEqual(CloudRows.visible(label + "\u{1B}[4;3HWork\u{1B}[2ming"), ["Alpha"])
+    XCTAssertNil(CloudRows.visible(first + "\u{1B}[4;3HWork"))
+    XCTAssertNil(CloudRows.visible(first + "\u{1B}[4;3HWork\u{1B}[4;9Hing"))
+    XCTAssertNil(CloudRows.visible(first + "\u{1B}[4;3H\u{1B}[2m"))
+    XCTAssertEqual(CloudRows.visible(first + "\u{1B}[4;3HReady"), [])
+  }
+
+  func testPartialControlSequenceOrUTF8DoesNotRenewAnOldFrame() {
+    for suffix in ["\u{1B}", "\u{1B}[", "\u{1B}[3;", "\u{1B}[3;5"] {
+      XCTAssertNil(CloudPolicy.labels(Data((first + suffix).utf8)))
+    }
+    XCTAssertNil(CloudPolicy.labels(Data(first.utf8) + Data([0xE2])))
+    XCTAssertNil(CloudPolicy.labels(Data((first + "\u{1B}[2J").utf8)))
+    XCTAssertEqual(CloudPolicy.labels(Data((first + "\u{1B}[2JNo cloud agents").utf8)), [])
+  }
+
+  func testInterleavedDiagnosticLinesDoNotBecomeLabelsOrActivity() {
+    let stream = "Working\r\n\u{1B}[3;5H☁️ A\r\nnote\r\n\u{1B}[4;3HWorking\r\nnote\r\n"
+    XCTAssertEqual(CloudPolicy.labels(Data(stream.utf8)), ["A"])
+    XCTAssertNil(CloudPolicy.labels(Data("diagnostic: No cloud sessions".utf8)))
+    XCTAssertNil(CloudRows.visible("\u{1B}[999;1H☁️ A\u{1B}[1000;3HWorking"))
+    XCTAssertNil(CloudRows.visible("\u{1B}[3;999H☁️ A\u{1B}[4;3HWorking"))
+  }
+}
+
+#if os(macOS)
+  import CryptoKit
+
+  extension TransportTests {
+    func testCloudDatesDoNotFollowTheSameLabelAcrossRoots() throws {
+      let key = SymmetricKey(size: .bits256)
+      let a = CloudReader.identifiers(["A", ""], root: root, key: key)
+      let b = CloudReader.identifiers(["A"], root: root.appendingPathComponent("two"), key: key)
+      XCTAssertNotEqual(a.first, b.first)
+      XCTAssertEqual(a.last, "")
+      XCTAssertEqual(a.first?.utf8.count, 64)
+      var starts = try CloudStarts(path: root.appendingPathComponent("cloud"))
+      XCTAssertEqual(try starts.resolve(a, now: 1, save: true), [1, 1])
+      XCTAssertEqual(try starts.resolve(b, now: 2, save: true), [2])
+      XCTAssertEqual(try starts.resolve(a, now: 3, save: false), [1, 3])
+    }
+  }
+#endif

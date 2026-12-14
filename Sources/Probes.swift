@@ -81,9 +81,15 @@
 
     static func sample(root: URL, key: SymmetricKey) throws -> [String] {
       try CLIProcess.run(root: root, terminal: true, seconds: 20) { fd, deadline in
-        try screen(fd: fd, deadline: deadline).map {
-          $0.isEmpty ? "" : Fingerprint.digest("cloud\u{0}" + $0, key: key)
-        }
+        identifiers(try screen(fd: fd, deadline: deadline), root: root, key: key)
+      }
+    }
+
+    static func identifiers(_ labels: [String], root: URL, key: SymmetricKey) -> [String] {
+      let context = root.standardizedFileURL.path
+      return labels.map {
+        $0.isEmpty
+          ? "" : Fingerprint.digest("cloud\u{0}\(context.utf8.count):\(context)\($0)", key: key)
       }
     }
 
