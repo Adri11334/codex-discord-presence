@@ -260,5 +260,36 @@
       XCTAssertThrowsError(try db.sessions(now: .max, settings: Settings()))
       XCTAssertThrowsError(try db.sessions(now: .min, settings: Settings()))
     }
+
+    func testBatchedSelectionMatchesIndexedOrderAndPairing() throws {
+      let ids = (0..<140).map { _ in UUID().uuidString }
+      seed(
+        state,
+        "INSERT INTO threads VALUES "
+          + ids.map { "('\($0)','','',998,'cli',0,1,'')" }.joined(separator: ","))
+      seed(
+        history,
+        ids.map {
+          """
+          INSERT INTO thread_turns VALUES ('\($0)','\(other)',989,'completed',9),
+            ('\($0)','\($0)',979,'inProgress',10);
+          INSERT INTO thread_items VALUES ('\($0)','\(other)',30,'fileChange',NULL),
+            ('\($0)','\($0)',8,'webSearch',NULL),
+            ('\($0)','\($0)',9,'commandExecution','{"command":"swift test"}');
+          """
+        }.joined(separator: "\n"))
+      let db = try CodexReader(root: root)
+      let first = try read(db)
+      XCTAssertEqual(first.filter { $0.action == "Running tests" }.count, 140)
+      XCTAssertEqual(first.count, 141)
+      XCTAssertLessThan(db.statements, 30)
+      seed(
+        history,
+        """
+        CREATE INDEX by_turn ON thread_turns(thread_id,rollout_ordinal DESC);
+        CREATE INDEX by_item ON thread_items(thread_id,turn_id,rollout_ordinal DESC);
+        """)
+      XCTAssertEqual(try read(db).map(\.action), first.map(\.action))
+    }
   }
 #endif

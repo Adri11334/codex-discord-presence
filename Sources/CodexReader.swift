@@ -100,20 +100,17 @@ extension Settings {
       try afterSelection?()
       try state.checkGeneration()
       try history.checkGeneration()
-      var agents = [(value: Agent, needsRoster: Bool)]()
-      for row in rows {
+      let candidates = rows.filter { UUID(uuidString: $0[0]) != nil }
+      let turns = try history.turns(candidates.map { $0[0] })
+      var selected = [(row: [String], active: SessionActivity.Active)]()
+      for row in candidates {
         let id = row[0]
-        guard UUID(uuidString: id) != nil else { continue }
-        let turn = try history.turn(id)
-        guard let active = try activity.resolve(row, turn: turn, observed: live[id], now: now)
+        guard let active = try activity.resolve(row, turn: turns[id], observed: live[id], now: now)
         else { continue }
-        let category = try history.action(id, turn: active.turn)
-        let updated = Int(row[3]) ?? 0
-        let agent = Agent(
-          model: row[1], effort: row[2], action: category, start: active.start, updated: updated,
-          child: row[5] == "1", goal: activeGoals.contains(id))
-        agents.append((agent, active.rosterOnly || updated < since))
+        selected.append((row, active))
       }
+      let categories = try history.actions(
+        selected.compactMap { record in record.active.turn.map { (record.row[0], $0) } })
       let reliableGoals = goals.current()
       let reliableRoster = roster?.current() ?? true
       if !reliableGoals || !reliableRoster {
@@ -123,11 +120,13 @@ extension Settings {
       }
       guard try history.version() == historyVersion, try state.version() == stateVersion
       else { throw DatabaseError.changed }
-      return agents.compactMap { record in
-        guard reliableRoster || !record.needsRoster else { return nil }
-        var agent = record.value
-        if !reliableGoals { agent.goal = false }
-        return agent
+      return selected.compactMap { row, active in
+        let updated = Int(row[3]) ?? 0
+        guard reliableRoster || (!active.rosterOnly && updated >= since) else { return nil }
+        return Agent(
+          model: row[1], effort: row[2], action: categories[row[0]] ?? "Thinking",
+          start: active.start, updated: updated, child: row[5] == "1",
+          goal: reliableGoals && activeGoals.contains(row[0]))
       }
     }
   }
