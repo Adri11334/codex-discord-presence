@@ -22,17 +22,18 @@
     let db: CodexReader
     private var tracker = AgentTracker()
     private let cloud = CloudReader()
-    private let account = AccountMonitor()
+    private let account: AccountMonitor
     private var starts: CloudStarts?
     private var key: SymmetricKey?
     private var keyRetry = 0
     private var storageRetry = 0
     private var degraded = Set<String>()
 
-    init(root: URL, folder: URL, settings: Settings) throws {
+    init(root: URL, folder: URL, settings: Settings, account: AccountMonitor? = nil) throws {
       self.settings = settings
       self.root = root
       self.folder = folder
+      self.account = account ?? AccountMonitor(folder: folder)
       db = try CodexReader(root: root)
     }
 
@@ -75,7 +76,13 @@
       return (keys ?? []).map { _ in now }
     }
 
+    func interrupt() {
+      account.interrupt()
+    }
+
     func read(elapsed: Int, preview: Bool) throws -> Preview {
+      var completed = false
+      defer { if !completed && !preview { interrupt() } }
       degraded.removeAll()
       let now = Int(Date().timeIntervalSince1970)
       let applications = NSRunningApplication.runningApplications(
@@ -132,6 +139,7 @@
       let summary =
         "desktop=\(desktop) active=\(agents.count) local=\(local) cloud=\(report) "
         + "children=\(children) source=\(source)" + health
+      completed = true
       return Preview(card: card, summary: summary, partial: false)
     }
   }

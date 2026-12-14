@@ -50,6 +50,7 @@ import Foundation
           status.update(summary, elapsed: elapsed)
           retry = 5
         } catch {
+          runtime?.interrupt()
           let code = reason(error)
           if error is RPCError {
             publication = Publication()

@@ -54,6 +54,22 @@ final class PrivacyTests: XCTestCase {
     XCTAssertEqual(restored.verifiedTotal(for: "A", now: 201), 30_000_000_000)
   }
 
+  func testUnsupportedUsageStopsRetriesUntilScopeChanges() throws {
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try! FileManager.default.removeItem(at: path) }
+    var counter = TokenCounter(cache: path)
+    try counter.refresh(now: 10, scope: "A") { 11_000_000_000 }
+    try counter.refresh(now: 21610, scope: "A") { throw TokenCounter.Failure.unsupported }
+    XCTAssertNil(counter.verifiedTotal(for: "A", now: 21611))
+    XCTAssertEqual(counter.source, "unsupported")
+    try counter.refresh(now: 100000, scope: "A") {
+      XCTFail("Repeated an unsupported request")
+      return 0
+    }
+    try counter.refresh(now: 100001, scope: "B") { 100_000_000_000 }
+    XCTAssertEqual(counter.verifiedTotal(for: "B", now: 100002), 100_000_000_000)
+  }
+
   func testPrivateFilesAndBoundedCloud() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try PrivateFiles.prepare(folder)

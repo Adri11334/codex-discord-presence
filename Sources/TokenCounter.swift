@@ -26,7 +26,7 @@ struct TokenCounter {
     let scope: String
   }
 
-  enum Failure: Error { case unavailable, invalidReply, timeout }
+  enum Failure: Error { case unavailable, invalidReply, timeout, unsupported }
   private let cache: URL
   private(set) var snapshot: Snapshot?
   private(set) var source = "unavailable"
@@ -91,6 +91,13 @@ struct TokenCounter {
     do {
       total = try fetch()
       guard total >= 0 else { throw Failure.invalidReply }
+    } catch Failure.unsupported {
+      // Avoid retrying an unsupported usage method until the account changes or we restart.
+      snapshot = nil
+      pendingSave = false
+      nextRead = .max
+      source = "unsupported"
+      return
     } catch {
       nextRead = clock + retry
       retry = min(900, retry * 2)

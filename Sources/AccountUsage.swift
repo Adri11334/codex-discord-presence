@@ -23,6 +23,12 @@
           buffer.removeSubrange(...end)
           let object = try JSONSerialization.jsonObject(with: line) as? [String: Any]
           guard object?["id"] as? Int == id else { continue }
+          if let error = object?["error"] as? [String: Any],
+            let code = error["code"] as? Int, [-32601, -32602].contains(code)
+          {
+            // Replaying the same unavailable method or parameters cannot repair the protocol.
+            throw TokenCounter.Failure.unsupported
+          }
           guard object?["result"] != nil, object?["error"] == nil else {
             throw TokenCounter.Failure.invalidReply
           }
@@ -123,21 +129,54 @@
   }
 
   final class AccountMonitor {
+    typealias Reader =
+      @Sendable (URL, SymmetricKey, TokenCounter, Int) throws -> AccountUsage.Sample
+    private let read: Reader
     private let probe = Probe<AccountUsage.Sample>()
-    private var counter = TokenCounter()
+    private var counter: TokenCounter
     private var last: AccountUsage.Sample?
     private var next = 0
     private var visibleSince: Int?
+    private var probeVisible = false
     var cacheDegraded: Bool { counter.pendingSave }
     private var retry = 60
     private(set) var source = "unavailable"
 
+    init(
+      folder: URL = Settings.directory,
+      read: @escaping Reader = {
+        try AccountUsage.read(root: $0, key: $1, counter: $2, elapsed: $3)
+      }
+    ) {
+      self.read = read
+      counter = TokenCounter(cache: folder.appendingPathComponent("account-usage-v2.json"))
+    }
+
+    func interrupt() {
+      visibleSince = nil
+      probeVisible = false
+      if last != nil {
+        last = nil
+        next = 0
+      }
+      source = "unavailable"
+    }
+
     func poll(root: URL, key: SymmetricKey, elapsed: Int, now: Int, visible: Bool) -> Int {
-      let total = accept(probe.take(), elapsed: elapsed, now: now, visible: visible)
+      if visible && visibleSince == nil { interrupt() }
+      if !visible { probeVisible = false }
+      var result = probe.take()
+      if visible, !probeVisible, case .success(let sample) = result {
+        // Retain the usage schedule but never promote a previous session's proof.
+        counter = sample.counter
+        result = nil
+        next = elapsed
+      }
+      let total = accept(result, elapsed: elapsed, now: now, visible: visible)
       if elapsed >= next, visible || last == nil || counter.due(at: elapsed) {
         let candidate = counter
-        probe.start {
-          try AccountUsage.read(root: root, key: key, counter: candidate, elapsed: elapsed)
+        if probe.start({ [read] in try read(root, key, candidate, elapsed) }) {
+          probeVisible = visible
         }
       }
       return total
@@ -153,6 +192,9 @@
           last = sample
           retry = 60
           next = sample.checked + (visible ? 40 : 60)
+        case .failure(TokenCounter.Failure.unsupported):
+          last = nil
+          next = .max
         case .failure:
           last = nil
           next = elapsed + retry
@@ -165,10 +207,10 @@
         self.last = nil
         next = elapsed
       }
-      guard let last, elapsed >= last.checked, elapsed - last.checked < 45,
+      guard visible, let last, elapsed >= last.checked, elapsed - last.checked < 45,
         let total = counter.verifiedTotal(for: last.scope, now: now)
       else {
-        source = "unavailable"
+        source = next == .max || counter.source == "unsupported" ? "unsupported" : "unavailable"
         return 0
       }
       source = counter.source
