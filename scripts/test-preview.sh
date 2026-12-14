@@ -36,3 +36,21 @@ if preview >/dev/null 2>&1; then exit 1; else [[ $? == 78 ]]; fi
 [[ "$(shasum -a 256 "$data"/*.sqlite)" = "$before" ]]
 [[ ! -e "$config/status" && ! -e "$config/private-key" ]]
 echo "Private release preview verified."
+
+# Run the real loop with no rows, no cloud, no account and no previous activity.
+sqlite3 -init /dev/null "$data/state_5.sqlite" "UPDATE threads SET archived=1"
+printf '%s' '{"cloud":false,"showTokens":false,"idleSeconds":0}' > "$config/config.json"
+[[ "$(preview)" = *'active=0 '* ]]
+env -i HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" CODEX_HOME="$data" \
+    PATH=/usr/bin:/bin "$bin" --run >"$sandbox/idle.log" 2>&1 &
+service=$!
+for (( tick=0; tick<100; tick++ )); do
+    if [[ -f "$config/status" ]] && grep -q "pid=$service idle .*active=0 " "$config/status"; then
+        break
+    fi
+    sleep 0.1
+done
+kill -TERM "$service"
+wait "$service"
+[[ "$tick" -lt 100 && ! -e "$config/private-key" ]]
+echo "Idle service and orderly termination verified."

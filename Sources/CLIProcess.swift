@@ -1,10 +1,47 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  import os
+
+  /// A child keeps its slot until waitpid has confirmed that it is gone.
+  final class ChildSlots: Sendable {
+    static let shared = ChildSlots(capacity: 4)
+    private struct State: Sendable {
+      var count = 0
+      var stopping = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let capacity: Int
+    init(capacity: Int) { self.capacity = capacity }
+    var active: Int { state.withLock { $0.count } }
+    var stopping: Bool { state.withLock { $0.stopping } }
+    func requestStop() { state.withLock { $0.stopping = true } }
+
+    func reserve() -> Bool {
+      state.withLock { current in
+        guard !current.stopping, current.count < capacity else { return false }
+        current.count += 1
+        return true
+      }
+    }
+
+    func release() { state.withLock { $0.count -= 1 } }
+
+    func reapWhenReady(_ finished: @escaping @Sendable () -> Bool) {
+      if finished() {
+        release()
+      } else {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [self] in
+          reapWhenReady(finished)
+        }
+      }
+    }
+  }
 
   /// Spawn with fixed stdio and no inherited descriptors. Only the owner calls waitpid.
   enum CLIProcess {
-    enum Failure: Error { case invalidBinary, launch, channel }
+    enum Failure: Error { case invalidBinary, launch, channel, busy }
 
     static func environment(root: URL, terminal: Bool) -> [String: String] {
       var env = [
@@ -18,37 +55,48 @@
 
     static func run<T>(
       root: URL, terminal: Bool, seconds: TimeInterval,
-      body: (Int32, Deadline) throws -> T
+      body: (Int32, Int32?, Deadline) throws -> T
     ) throws -> T {
-      let url = ClientTrust.cli
-      guard ClientTrust.validCLI(url) else { throw Failure.invalidBinary }
-      return try child(
-        url: url, args: terminal ? ["agents", "--cloud"] : ["app-server"],
-        root: root, terminal: terminal, seconds: seconds, body: body)
+      try launch(
+        url: ClientTrust.cli, args: terminal ? ["agents", "--cloud"] : ["app-server"],
+        root: root, terminal: terminal, seconds: seconds, validate: ClientTrust.validCLI, body: body
+      )
     }
 
-    static func child<T>(
-      url: URL, args: [String], root: URL, terminal: Bool,
-      seconds: TimeInterval, didLaunch: (pid_t) -> Void = { _ in },
-      body: (Int32, Deadline) throws -> T
+    static func launch<T>(
+      url: URL, args: [String], root: URL, terminal: Bool, seconds: TimeInterval,
+      slots: ChildSlots = .shared, validate: (URL) -> Bool, didLaunch: (pid_t) -> Void = { _ in },
+      body: (Int32, Int32?, Deadline) throws -> T
     ) throws -> T {
       let deadline = Deadline(seconds: seconds)
+      let reading = deadline.reserving(min(0.25, seconds / 4)) { slots.stopping }
+      guard slots.reserve() else { throw Failure.busy }
+      var pid: pid_t = -1
+      defer {
+        if pid > 0 { finish(pid, deadline: deadline, slots: slots) } else { slots.release() }
+      }
+      guard validate(url) else { throw Failure.invalidBinary }
+      guard !reading.expired else { throw RPCError.timeout }
       var parent: Int32 = -1
       var child: Int32 = -1
+      var errors: Int32 = -1
+      var diagnostics: Int32 = -1
+      defer {
+        for descriptor in [parent, child, errors, diagnostics] where descriptor >= 0 {
+          close(descriptor)
+        }
+      }
       if terminal {
         var size = winsize(ws_row: 120, ws_col: 200, ws_xpixel: 0, ws_ypixel: 0)
-        guard openpty(&parent, &child, nil, nil, &size) == 0 else { throw Failure.channel }
+        guard openpty(&parent, &child, nil, nil, &size) == 0,
+          openpty(&errors, &diagnostics, nil, nil, &size) == 0
+        else { throw Failure.channel }
+        try Deadline.nonblocking(errors)
       } else {
         var pair: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw Failure.channel }
         parent = pair[0]
         child = pair[1]
-      }
-      var pid: pid_t = -1
-      defer {
-        close(parent)
-        if child >= 0 { close(child) }
-        if pid > 0 { finish(pid) }
       }
       try Deadline.nonblocking(parent)
       if !terminal {
@@ -63,15 +111,21 @@
       defer { posix_spawn_file_actions_destroy(&actions) }
       guard posix_spawnattr_init(&attributes) == 0 else { throw Failure.launch }
       defer { posix_spawnattr_destroy(&attributes) }
-      let flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)
-      guard posix_spawnattr_setflags(&attributes, flags) == 0,
+      var defaults = sigset_t()
+      sigemptyset(&defaults)
+      sigaddset(&defaults, SIGTERM)
+      sigaddset(&defaults, SIGINT)
+      let flags = Int16(
+        POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)
+      guard posix_spawnattr_setsigdefault(&attributes, &defaults) == 0,
+        posix_spawnattr_setflags(&attributes, flags) == 0,
         posix_spawnattr_setpgroup(&attributes, 0) == 0,
         posix_spawn_file_actions_adddup2(&actions, child, STDIN_FILENO) == 0,
         posix_spawn_file_actions_adddup2(&actions, child, STDOUT_FILENO) == 0
       else { throw Failure.launch }
       let err =
         terminal
-        ? posix_spawn_file_actions_adddup2(&actions, child, STDERR_FILENO)
+        ? posix_spawn_file_actions_adddup2(&actions, diagnostics, STDERR_FILENO)
         : posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
       guard err == 0 else { throw Failure.launch }
       // Never pick up the current repository as the CLI's working directory.
@@ -99,35 +153,47 @@
         for p in envp { free(p) }
       }
       var launched: pid_t = 0
-      guard !deadline.expired, argv.dropLast().allSatisfy({ $0 != nil }),
+      guard !reading.expired, argv.dropLast().allSatisfy({ $0 != nil }),
         envp.dropLast().allSatisfy({ $0 != nil }),
         posix_spawn(&launched, url.path, &actions, &attributes, &argv, &envp) == 0
       else { throw Failure.launch }
       pid = launched
       close(child)
       child = -1
+      if diagnostics >= 0 {
+        close(diagnostics)
+        diagnostics = -1
+      }
       didLaunch(pid)
-      return try body(parent, deadline)
+      guard !reading.expired else { throw RPCError.timeout }
+      let result = try body(parent, terminal ? errors : nil, reading)
+      guard !deadline.expired, !slots.stopping else { throw RPCError.timeout }
+      return result
     }
 
-    private static func finish(_ pid: pid_t) {
-      // The child's PID cannot be reused until it has been reaped. Stop if ownership is lost.
+    private enum ChildState { case running, collected, uncertain }
+
+    private static func state(of pid: pid_t) -> ChildState {
+      var result: pid_t
+      repeat { result = waitpid(pid, nil, WNOHANG) } while result == -1 && errno == EINTR
+      if result == pid || (result == -1 && errno == ECHILD) { return .collected }
+      return result == 0 ? .running : .uncertain
+    }
+
+    private static func finish(_ pid: pid_t, deadline: Deadline, slots: ChildSlots) {
+      // Only signal a child we still own. Never block a worker waiting for termination.
       for signal in [SIGTERM, SIGKILL] {
-        var status: Int32 = 0
-        var result: pid_t
-        repeat { result = waitpid(pid, &status, WNOHANG) } while result == -1 && errno == EINTR
-        guard result == 0 else { return }
-        guard kill(pid, signal) == 0 || errno == ESRCH else { return }
-        let end = Deadline(seconds: 0.25)
+        let current = state(of: pid)
+        if current == .collected { return slots.release() }
+        guard current == .running else { break }
+        guard kill(pid, signal) == 0 || errno == ESRCH else { break }
+        let end = deadline.slice(signal == SIGTERM ? min(0.1, deadline.remaining / 2) : 0.12)
         while !end.expired {
-          let result = waitpid(pid, &status, WNOHANG)
-          if result == pid || (result < 0 && errno == ECHILD) { return }
-          usleep(10_000)
+          if state(of: pid) == .collected { return slots.release() }
+          usleep(2_000)
         }
       }
-      DispatchQueue.global(qos: .utility).async {
-        while waitpid(pid, nil, 0) == -1 && errno == EINTR {}
-      }
+      slots.reapWhenReady { state(of: pid) == .collected }
     }
   }
 #endif

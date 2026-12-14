@@ -87,7 +87,7 @@
       root: URL, key: SymmetricKey, counter: TokenCounter, elapsed: Int,
       preview: Bool = false
     ) throws -> Sample {
-      try CLIProcess.run(root: root, terminal: false, seconds: 12) { fd, deadline in
+      try CLIProcess.run(root: root, terminal: false, seconds: 12) { fd, _, deadline in
         var client = AccountUsage(fd: fd, deadline: deadline)
         return try client.sample(
           root: root, key: key, counter: counter, elapsed: elapsed, preview: preview)

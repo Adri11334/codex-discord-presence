@@ -80,8 +80,9 @@
     }
 
     static func sample(root: URL, key: SymmetricKey) throws -> [String] {
-      try CLIProcess.run(root: root, terminal: true, seconds: 20) { fd, deadline in
-        identifiers(try screen(fd: fd, deadline: deadline), root: root, key: key)
+      try CLIProcess.run(root: root, terminal: true, seconds: 20) { fd, errors, deadline in
+        let labels = try screen(fd: fd, diagnostics: errors, deadline: deadline)
+        return identifiers(labels, root: root, key: key)
       }
     }
 
@@ -93,33 +94,47 @@
       }
     }
 
-    static func screen(fd: Int32, deadline: Deadline) throws -> [String] {
-      var screen = Data()
+    static func screen(fd: Int32, diagnostics: Int32? = nil, deadline: Deadline) throws -> [String]
+    {
+      var channels = [fd] + [diagnostics].compactMap { $0 }
+      var output = [Int32: Data]()
       var parsed = 0
+      var size = 0
+      let limit = 2_000_000
       var buffer = [UInt8](repeating: 0, count: 32768)
       let cursor = Data("\u{1B}[6n".utf8)
-      while !deadline.expired, screen.count < 2_000_000 {
-        let ready: Bool
-        do {
-          ready = try deadline.wait(fd, POLLIN, slice: 350)
-        } catch RPCError.disconnected {
-          break  // Drain the final frame below even if the CLI has already exited.
-        }
-        if !ready {
-          if parsed != screen.count, let result = CloudPolicy.labels(screen) { return result }
-          parsed = screen.count
+      func parse() -> [String]? {
+        let main = output[fd] ?? Data()
+        if let result = CloudPolicy.labels(main) { return result }
+        // Some renderers use the second terminal. Never join output from different channels.
+        guard main.range(of: Data("☁".utf8)) == nil, let diagnostics,
+          let other = output[diagnostics], other.contains(27)
+        else { return nil }
+        return CloudPolicy.labels(other)
+      }
+      while !channels.isEmpty, size < limit {
+        let ready = try deadline.readable(channels, slice: 350)
+        if ready.isEmpty {
+          if parsed != size, let result = parse() { return result }
+          parsed = size
           continue
         }
-        let count = Darwin.read(fd, &buffer, min(buffer.count, 2_000_000 - screen.count))
-        if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-        guard count > 0 else { break }
-        let from = max(0, screen.count - cursor.count + 1)
-        screen.append(contentsOf: buffer.prefix(count))
-        if screen.range(of: cursor, in: from..<screen.count) != nil {
-          try deadline.write(Data("\u{1b}[1;1R".utf8), to: fd)
+        for channel in ready where size < limit {
+          let count = Darwin.read(channel, &buffer, min(buffer.count, limit - size))
+          if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+          guard count > 0 else {
+            channels.removeAll { $0 == channel }
+            continue
+          }
+          let from = max(0, (output[channel]?.count ?? 0) - cursor.count + 1)
+          output[channel, default: Data()].append(contentsOf: buffer.prefix(count))
+          size += count
+          if let bytes = output[channel], bytes.range(of: cursor, in: from..<bytes.count) != nil {
+            try deadline.write(Data("\u{1b}[1;1R".utf8), to: fd)
+          }
         }
       }
-      guard screen.count < 2_000_000, let result = CloudPolicy.labels(screen) else {
+      guard size < limit, !deadline.expired, let result = parse() else {
         throw TokenCounter.Failure.invalidReply
       }
       return result

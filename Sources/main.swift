@@ -27,13 +27,26 @@ import Foundation
   }
 
   @MainActor
-  func serve(folder: URL) -> Never {
+  func serve(folder: URL) {
+    let slots = ChildSlots.shared
+    let wake = DispatchSemaphore(value: 0)
+    let signals = [SIGTERM, SIGINT].map { number in
+      signal(number, SIG_IGN)
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .utility))
+      source.setEventHandler {
+        slots.requestStop()
+        wake.signal()
+      }
+      source.activate()
+      return source
+    }
+    defer { for source in signals { source.cancel() } }
     let epoch = ContinuousClock.now
     let status = StatusWriter(folder: folder)
     var runtime: Runtime?
     var publication = Publication()
     var retry = 5
-    while true {
+    while !slots.stopping {
       RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.001))
       let elapsed = Int(epoch.duration(to: .now).components.seconds)
       var delay = 5
@@ -46,6 +59,7 @@ import Foundation
           }
           guard let runtime else { return }
           let preview = try runtime.read(elapsed: elapsed, preview: false)
+          guard !slots.stopping else { return }
           let summary = try publication.send(preview, settings: runtime.settings, elapsed: elapsed)
           status.update(summary, elapsed: elapsed)
           retry = 5
@@ -63,8 +77,12 @@ import Foundation
           retry = min(60, retry * 2)
         }
       }
-      Thread.sleep(forTimeInterval: TimeInterval(delay))
+      if wake.wait(timeout: .now() + Double(delay)) == .success { break }
     }
+    runtime?.interrupt()
+    publication.clear()
+    let drain = Deadline(seconds: 1)
+    while slots.active > 0 && !drain.expired { usleep(10_000) }
   }
 
   MainActor.assumeIsolated {
@@ -78,6 +96,7 @@ import Foundation
     if mode == "--run" {
       umask(0o077)
       serve(folder: folder)
+      return
     }
     do {
       let runtime = try load(folder)

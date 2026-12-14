@@ -5,6 +5,23 @@
   import XCTest
   @testable import CodexPresence
 
+  extension CLIProcess {
+    static func testProgram(_ url: URL) -> Bool {
+      ["/bin/sleep", "/bin/cat", "/bin/sh", "/usr/bin/env"].contains(url.path)
+    }
+
+    static func child<T>(
+      url: URL, args: [String], root: URL, terminal: Bool,
+      seconds: TimeInterval, didLaunch: (pid_t) -> Void = { _ in },
+      body: (Int32, Deadline) throws -> T
+    ) throws -> T {
+      try launch(
+        url: url, args: args, root: root, terminal: terminal, seconds: seconds,
+        validate: testProgram, didLaunch: didLaunch
+      ) { fd, _, deadline in try body(fd, deadline) }
+    }
+  }
+
   final class TransportTests: XCTestCase {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     override func setUpWithError() throws { try PrivateFiles.prepare(root) }
