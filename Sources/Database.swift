@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
   import SQLite3
 
@@ -6,16 +7,39 @@
 
   /// A cycle owns its handles. No handle or read transaction survives a poll.
   final class DB {
+    struct Stamp: Equatable {
+      let device: dev_t
+      let inode: ino_t
+      let size: off_t
+      let seconds: Int
+      let nanos: Int
+
+      init?(_ path: String) {
+        var file = stat()
+        guard stat(path, &file) == 0, file.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = file.st_dev
+        inode = file.st_ino
+        size = file.st_size
+        seconds = file.st_ctimespec.tv_sec
+        nanos = file.st_ctimespec.tv_nsec
+      }
+    }
+
     enum Value {
       case text(String)
       case number(Int)
     }
     private var db: OpaquePointer?
     private var prepared: [String: OpaquePointer] = [:]
-    private let deadline: TimeInterval
+    private let path: String
+    private let original: Stamp
+    private var deadline: TimeInterval
     private(set) var statementCount = 0
 
     init(_ url: URL, deadline: TimeInterval = .infinity) throws {
+      path = url.path
+      guard let stamp = Stamp(path) else { throw DatabaseError.unavailable }
+      original = stamp
       self.deadline = deadline
       guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
         sqlite3_db_readonly(db, "main") == 1, sqlite3_busy_timeout(db, 100) == SQLITE_OK
@@ -32,6 +56,13 @@
           return ProcessInfo.processInfo.systemUptime >= reader.deadline ? 1 : 0
         }, Unmanaged.passUnretained(self).toOpaque())
     }
+
+    func within<T>(_ seconds: TimeInterval, _ body: () throws -> T) rethrows -> T {
+      let overall = deadline
+      deadline = min(overall, ProcessInfo.processInfo.systemUptime + seconds)
+      defer { deadline = overall }
+      return try body()
+    }
     deinit {
       guard let db else { return }
       sqlite3_progress_handler(db, 0, nil, nil)
@@ -44,7 +75,10 @@
       var result: OpaquePointer?
       guard sqlite3_prepare_v2(db, sql, -1, &result, nil) == SQLITE_OK,
         let stmt = result
-      else { throw DatabaseError.incompatible }
+      else {
+        try checkGeneration()
+        throw DatabaseError.incompatible
+      }
       prepared[sql] = stmt
       return stmt
     }
@@ -85,7 +119,9 @@
           rows.append(row)
         case SQLITE_DONE: return rows
         case SQLITE_INTERRUPT: throw DatabaseError.budget
-        default: throw DatabaseError.unavailable
+        default:
+          try checkGeneration()
+          throw DatabaseError.unavailable
         }
       }
     }
@@ -94,7 +130,14 @@
       guard let result = try query("PRAGMA data_version").first?.first else {
         throw DatabaseError.unavailable
       }
+      try checkGeneration()
       return result
+    }
+
+    func checkGeneration() throws {
+      guard let current = Stamp(path), current.device == original.device,
+        current.inode == original.inode
+      else { throw DatabaseError.changed }
     }
   }
 #endif
