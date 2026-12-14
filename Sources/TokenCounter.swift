@@ -23,6 +23,7 @@ struct TokenCounter {
   struct Snapshot: Codable, Equatable {
     let total: Int
     let fetchedAt: Int
+    let scope: String
   }
 
   enum Failure: Error { case unavailable, invalidReply, timeout }
@@ -30,43 +31,69 @@ struct TokenCounter {
   private(set) var snapshot: Snapshot?
   private(set) var source = "unavailable"
   private var nextRead = 0
+  private var retry = 60
+  private var activeScope: String?
+  static let lifetimeSeconds = 6 * 3600
 
-  init(cache: URL = Settings.directory.appendingPathComponent("account-usage-v1.json")) {
+  init(cache: URL = Settings.directory.appendingPathComponent("account-usage-v2.json")) {
     self.cache = cache
   }
 
   mutating func load() throws {
-    guard FileManager.default.fileExists(atPath: cache.path) else { return }
-    let saved: Snapshot
     do {
-      saved = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: cache))
+      guard let data = try PrivateFiles.read(cache, maxBytes: 1024) else { return }
+      let saved = try JSONDecoder().decode(Snapshot.self, from: data)
+      guard saved.total >= 0, saved.fetchedAt > 0 else { return }
+      snapshot = saved
+      source = "cached"
     } catch is DecodingError {
-      // Discard invalid data in memory and rebuild the snapshot on the next live read.
-      snapshot = nil
-      nextRead = 0
-      return
+      discard()
+    } catch PrivateFiles.Failure.oversized {
+      discard()
     }
-    guard saved.total >= 0, saved.fetchedAt > 0 else { return }
-    snapshot = saved
-    source = "cached"
   }
 
-  mutating func refresh(now: Int, fetch: () throws -> Int) throws {
-    guard now >= nextRead else { return }
-    nextRead = now + 6 * 3600
+  mutating func discard() {
+    snapshot = nil
+    activeScope = nil
+    source = "unavailable"
+    nextRead = 0
+    retry = 60
+  }
+
+  /// A disk snapshot is only a candidate, never sufficient to publish by itself.
+  func verifiedTotal(for scope: String?, now: Int) -> Int? {
+    guard let scope, !scope.isEmpty, let snapshot, snapshot.scope == scope,
+      snapshot.fetchedAt <= now, now - snapshot.fetchedAt < Self.lifetimeSeconds
+    else { return nil }
+    return snapshot.total
+  }
+
+  mutating func refresh(now: Int, elapsed: Int? = nil, scope: String = "",
+    fetch: () throws -> Int) throws {
+    let clock = elapsed ?? now
+    if activeScope != scope {
+      if snapshot?.scope != scope { discard() }
+      activeScope = scope
+      nextRead = 0
+    }
+    guard clock >= nextRead else { return }
     let total: Int
     do {
       total = try fetch()
       guard total >= 0 else { throw Failure.invalidReply }
     } catch {
-      // Never replace a known account total with zero or the old local estimate.
+      nextRead = clock + retry
+      retry = min(900, retry * 2)
       source = snapshot == nil ? "unavailable" : "cached"
       return
     }
-    let fresh = Snapshot(total: total, fetchedAt: now)
+    retry = 60
+    nextRead = clock + Self.lifetimeSeconds
+    let fresh = Snapshot(total: total, fetchedAt: now, scope: scope)
     snapshot = fresh
     source = "account"
-    try JSONEncoder().encode(fresh).write(to: cache, options: .atomic)
+    try PrivateFiles.save(JSONEncoder().encode(fresh), to: cache)
   }
 
   static func lifetime(_ reply: Data) throws -> Int {

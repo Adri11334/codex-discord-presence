@@ -11,22 +11,6 @@ extension Settings {
   }
 }
 
-enum CloudPolicy {
-  static func interval(localActive: Bool, remote: Int?) -> Int {
-    localActive || (remote ?? 0) > 0 ? 60 : 180
-  }
-
-  static func parse(_ data: Data) -> Int? {
-    labels(data)?.count
-  }
-
-  static func labels(_ data: Data) -> [String]? {
-    // The CLI paints many loading frames. Only the overview can contain cloud rows.
-    guard let marker = data.range(of: Data("☁".utf8)) else { return nil }
-    let start = max(data.startIndex, marker.lowerBound - 256)
-    return CloudRows.visible(String(decoding: data[start...], as: UTF8.self))
-  }
-}
 
 #if os(macOS)
   import SQLite3
