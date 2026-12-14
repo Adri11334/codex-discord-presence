@@ -52,4 +52,6 @@ bash scripts/check-history.sh
 docker build --progress plain .
 ```
 
-The installer test replaces Swift and launchctl with local doubles in an isolated HOME. The preview smoke test uses synthetic databases and disabled integrations. None of these checks needs an existing account or a real activity. The history check covers the current committed ancestry. Review staged changes separately. To update the Docker image, inspect the official Swift multi-platform manifest, review the new digest and rebuild the portable tests. The Linux suite does not exercise Apple frameworks, macOS SQLite integration, the LaunchAgent or native Discord IPC.
+The installer test replaces Swift and launchctl with local doubles in an isolated HOME. The preview smoke test uses synthetic databases and disabled integrations. None of these checks needs an existing account or a real activity. The history check covers the current committed ancestry. Review staged changes separately.
+
+The Docker build compiles all portable tests first. On ARM Linux the XCTest runner sometimes stalled between cases, including in an empty control package with trivial assertions. The test step isolates each case using SwiftPM's parallel mode with one worker on a single allowed CPU. It fails on timeout after two minutes. No test filter is applied. The Linux suite does not exercise Apple frameworks, macOS SQLite integration, the LaunchAgent or native Discord IPC. To update the Docker image, inspect the official Swift multi-platform manifest, review the new digest and rebuild the portable tests.
