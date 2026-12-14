@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!Package.swift
+!Sources/
+!Sources/*.swift
+!Tests/
+!Tests/*.swift

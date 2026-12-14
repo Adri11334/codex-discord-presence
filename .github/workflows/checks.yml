@@ -1,0 +1,38 @@
+name: Checks
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Native tests, release build and static checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test
+          swift build -c release
+          swiftc -swift-version 6 -warnings-as-errors -typecheck Sources/*.swift
+          xcrun swift-format lint --strict Sources/*.swift Tests/*.swift Package.swift
+          for script in *.sh scripts/*.sh; do bash -n "$script"; done
+          plutil -lint LaunchAgent.plist
+          bash scripts/test-preview.sh
+          bash scripts/test-install.sh
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: bash scripts/check-history.sh
+      - run: docker build --progress plain .

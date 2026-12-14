@@ -2,3 +2,21 @@
 .swiftpm/
 .DS_Store
 *.log
+
+# Runtime data and local settings must not end up in a public checkout.
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.jsonl
+.env
+.env.*
+.codex/
+auth.json
+config.json
+account-usage-*.json
+cloud-starts.json
+baselines-*.json
+private-key
+status
+!Tests/Fixtures/*.jsonl
