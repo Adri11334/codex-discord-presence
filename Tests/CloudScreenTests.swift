@@ -7,6 +7,37 @@ final class CloudScreenTests: XCTestCase {
   private let first = "\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking"
   private let second = "\u{1B}[8;5H☁️ B\u{1B}[9;3HWorking"
 
+  func testCloudStatusDetailsPreserveBothActiveRows() {
+    let screen = first + " · work" + second
+    XCTAssertEqual(CloudPolicy.labels(Data(screen.utf8)), ["A", "B"])
+    let styled = first + "\u{1B}[2m · other\u{1B}[0m" + second
+    XCTAssertEqual(CloudPolicy.labels(Data(styled.utf8)), ["A", "B"])
+    XCTAssertEqual(CloudRows.visible(screen + "\u{1B}[4;3HReady · work"), ["B"])
+    for state in ["Ready", "Waiting", "Done", "Failed", "Stopped"] {
+      XCTAssertEqual(CloudRows.visible(first + "\u{1B}[4;3H" + state + " · Working"), [])
+    }
+  }
+
+  func testUnknownStateCannotMaskWorkOrConfirmAnEmptyOverview() {
+    let unknown = "\u{1B}[8;5H☁️ B\u{1B}[9;3H"
+    for state in ["Paused", "WorkingElsewhere", "Not Working", "Working now", "Paused · Working"] {
+      let row = unknown + state
+      XCTAssertNil(CloudRows.visible(row))
+      XCTAssertEqual(CloudRows.visible(first + row), ["A"])
+      XCTAssertEqual(CloudRows.visible(row + first), ["A"])
+      XCTAssertNil(CloudRows.visible(first + "\u{1B}[4;3HReady" + row))
+    }
+  }
+
+  func testTruncatedStatesDoNotReplaceLastCompleteSnapshot() {
+    for partial in ["", "Work", "Working ·", "Working ·  ", "Rea"] {
+      let screen = first + "\u{1B}[8;5H☁️ B\u{1B}[9;3H" + partial
+      XCTAssertNil(CloudPolicy.labels(Data(screen.utf8)))
+    }
+    XCTAssertNil(CloudRows.visible(first + " · "))
+    XCTAssertNil(CloudRows.visible(first + " · work\u{1B}[2J"))
+  }
+
   func testLocalReplacementCannotRenewCloudWork() {
     let local = "\u{1B}[3;5H● Local\u{1B}[4;3HWorking"
     XCTAssertNil(CloudRows.visible(local))

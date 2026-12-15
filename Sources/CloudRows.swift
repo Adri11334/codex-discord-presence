@@ -49,6 +49,33 @@ enum CloudRows {
     var state = Field()
   }
 
+  private enum Activity {
+    case working, inactive, unknown, incomplete
+
+    init(_ text: String) {
+      // The CLI can append context after a middle dot. Only the leading field is a state.
+      let state: String
+      if let separator = text.range(of: " · ") {
+        state = String(text[..<separator.lowerBound])
+      } else if text.isEmpty || text.hasSuffix(" ·") {
+        self = .incomplete
+        return
+      } else {
+        state = text
+      }
+      let inactive = ["Ready", "Failed", "Stopped", "Waiting", "Done"]
+      if state == "Working" {
+        self = .working
+      } else if inactive.contains(state) {
+        self = .inactive
+      } else if "Working".hasPrefix(text) || inactive.contains(where: { $0.hasPrefix(text) }) {
+        self = .incomplete
+      } else {
+        self = .unknown
+      }
+    }
+  }
+
   private struct Frame {
     var rows = [Int: Row]()
     var line = 0
@@ -133,18 +160,21 @@ enum CloudRows {
     func labels() -> [String]? {
       guard !rows.isEmpty else { return empty ? [] : nil }
       var result = [String]()
+      var unknown = false
       for key in rows.keys.sorted() {
         guard let row = rows[key], row.state.valid, row.label.valid else { return nil }
-        switch row.state.trimmed {
-        case "Working":
+        switch Activity(row.state.trimmed) {
+        case .working:
           result.append(
             row.label.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
               .precomposedStringWithCanonicalMapping)
-        case "Ready", "Failed", "Stopped", "Waiting", "Done": continue
-        default: return nil
+        case .inactive: continue
+        case .incomplete: return nil
+        case .unknown: unknown = true
         }
       }
-      return result
+      // An unfamiliar state cannot prove the screen is idle or hide confirmed work.
+      return unknown && result.isEmpty ? nil : result
     }
   }
 
