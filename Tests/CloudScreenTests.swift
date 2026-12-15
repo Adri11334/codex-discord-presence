@@ -161,18 +161,49 @@ final class CloudScreenTests: XCTestCase {
   import CryptoKit
 
   extension TransportTests {
-    func testEmptyPrimaryDiagnosticCannotOverridePositionedWorkingRows() throws {
+    private func cloudScreens(_ primary: String, _ secondary: String) throws -> CloudActivity {
+      var result: CloudActivity?
       try pair { client, peer in
         try pair { second, producer in
           let deadline = Deadline(seconds: 2)
-          try deadline.write(Data("No cloud agents\n".utf8), to: peer)
-          try deadline.write(Data("\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking".utf8), to: producer)
+          try deadline.write(Data(primary.utf8), to: peer)
+          try deadline.write(Data(secondary.utf8), to: producer)
           shutdown(peer, SHUT_WR)
           shutdown(producer, SHUT_WR)
-          XCTAssertEqual(
-            try CloudReader.screen(fd: client, diagnostics: second, deadline: deadline), ["A"])
+          result = try CloudReader.overview(fd: client, diagnostics: second, deadline: deadline)
         }
       }
+      return try XCTUnwrap(result)
+    }
+
+    func testEmptyPrimaryDiagnosticCannotOverridePositionedWorkingRows() throws {
+      let active = "\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking"
+      XCTAssertEqual(try cloudScreens("No cloud agents\n", active), CloudActivity(working: ["A"]))
+    }
+
+    func testUnpositionedGlyphCannotHideASecondTerminal() throws {
+      let rows = "\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking\u{1B}[8;5H☁️ B\u{1B}[9;3HWorking"
+      for main in [
+        "note ☁️\n", "\u{1B}[3;9H☁️ title", "\u{1B}[3;5H● Local ☁️ X\u{1B}[4;3HWorking",
+        "No cloud sessions\n\u{1B}[7;24Hbranch/☁️", rows + "\u{1B}[2J",
+      ] {
+        XCTAssertEqual(try cloudScreens(main, rows), CloudActivity(working: ["A", "B"]))
+      }
+    }
+
+    func testIndependentCloudScreensCannotMergeOrEraseConfirmedRows() throws {
+      let first = "\u{1B}[3;5H☁️ A\u{1B}[4;3H"
+      let second = "\u{1B}[8;5H☁️ B\u{1B}[9;3HWorking"
+      let empty = "\u{1B}[2mNo cloud agents\u{1B}[0m"
+      XCTAssertEqual(try cloudScreens("note ☁️\n", empty), CloudActivity())
+      XCTAssertEqual(try cloudScreens("note ☁️\n", first + "Needs input"), CloudActivity(waiting: 1))
+      XCTAssertEqual(try cloudScreens(first + "Working", second), CloudActivity(working: ["A"]))
+      XCTAssertEqual(try cloudScreens(first + "Needs input", second), CloudActivity(waiting: 1))
+      XCTAssertEqual(try cloudScreens(first + "Ready", second), CloudActivity(ready: 1))
+      XCTAssertEqual(try cloudScreens(first + "Work", second), CloudActivity(working: ["B"]))
+      XCTAssertThrowsError(try cloudScreens(first + "Work", first + "Ready"))
+      XCTAssertThrowsError(try cloudScreens(first + "Work", empty))
+      XCTAssertThrowsError(try cloudScreens(first + "Working\u{1B}[", empty))
     }
 
     func testCloudTransportKeepsOnlyConfirmedRowsWhenOtherStatusIsOpening() throws {
