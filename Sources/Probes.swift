@@ -118,11 +118,20 @@
       func parse() -> CloudActivity? {
         let main = output[fd] ?? Data()
         let primary = CloudPolicy.overview(main)
-        // Some renderers use the second terminal. Never join output from different channels.
-        guard main.range(of: Data("☁".utf8)) == nil, let diagnostics,
-          let other = output[diagnostics], other.contains(27)
+        // A rendered row outranks arbitrary glyphs in diagnostics. Never join the channels.
+        if let primary, !primary.working.isEmpty || (!primary.partial && primary != CloudActivity())
+        {
+          return primary
+        }
+        guard let diagnostics, let other = output[diagnostics], other.contains(27),
+          let secondary = CloudPolicy.overview(other)
         else { return primary }
-        return CloudPolicy.overview(other) ?? primary
+        // An empty message cannot certify idle during an interrupted redraw.
+        if primary?.partial == true, secondary.working.isEmpty { return primary }
+        if secondary == CloudActivity(), main.contains(27), main.range(of: Data("☁".utf8)) != nil {
+          return primary
+        }
+        return secondary
       }
       var pending: CloudActivity?
       while !channels.isEmpty, size < limit {
