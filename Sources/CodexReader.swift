@@ -29,7 +29,9 @@ extension Settings {
       activity = SessionActivity(root: root)
     }
 
-    func sessions(now: Int, settings: Settings, desktopLaunch: Int? = nil) throws -> [Agent] {
+    func sessions(
+      now: Int, settings: Settings, desktopLaunch: Int? = nil, daemon: DaemonStatus.Activity = [:]
+    ) throws -> [Agent] {
       guard (0..<100_000_000_000).contains(now) else { throw DatabaseError.invalidValue }
       let deadline = ProcessInfo.processInfo.systemUptime + cycleBudget
       activity.journal.begin()
@@ -43,7 +45,7 @@ extension Settings {
           unavailable.removeAll()
           result = try read(
             now: now, settings: settings, launch: desktopLaunch, deadline: deadline,
-            finalAttempt: attempt == 1)
+            finalAttempt: attempt == 1, daemon: daemon)
           break
         } catch DatabaseError.changed where attempt == 0 {
           continue
@@ -56,7 +58,8 @@ extension Settings {
     }
 
     private func read(
-      now: Int, settings: Settings, launch: Int?, deadline: TimeInterval, finalAttempt: Bool
+      now: Int, settings: Settings, launch: Int?, deadline: TimeInterval, finalAttempt: Bool,
+      daemon: DaemonStatus.Activity
     ) throws -> [Agent] {
       let state = try DB(root.appendingPathComponent("state_5.sqlite"), deadline: deadline)
       let history = try DB(
@@ -96,20 +99,17 @@ extension Settings {
         }
       }
       let since = now - min(86400, max(30, settings.staleSeconds ?? 300))
-      let rows = try activity.candidates(state: state, since: since, now: now, live: live)
+      let source = try LocalActivity(state: state)
+      let ids = Set(live.keys).union(daemon.keys)
+      let rows = try activity.candidates(source: source, since: since, now: now, live: ids)
       if activity.incomplete { throw DatabaseError.budget }
       try afterSelection?()
       try state.checkGeneration()
       try history.checkGeneration()
       let candidates = rows.filter { UUID(uuidString: $0[0]) != nil }
-      let turns = try history.turns(candidates.map { $0[0] })
-      var selected = [(row: [String], active: SessionActivity.Active)]()
-      for row in candidates {
-        let id = row[0]
-        guard let active = try activity.resolve(row, turn: turns[id], observed: live[id], now: now)
-        else { continue }
-        selected.append((row, active))
-      }
+      var status = ThreadStatus(now: now, since: since, live: live, daemon: daemon)
+      let selected = try status.select(
+        candidates, source: source, activity: activity, history: history)
       let categories = try history.actions(
         selected.compactMap { record in record.active.turn.map { (record.row[0], $0) } })
       let reliableGoals = goals.current()
@@ -126,8 +126,8 @@ extension Settings {
         guard reliableRoster || (!active.rosterOnly && updated >= since) else { return nil }
         return Agent(
           model: row[1], effort: row[2], action: categories[row[0]] ?? "Thinking",
-          start: active.start, updated: updated, child: row[5] == "1",
-          goal: reliableGoals && activeGoals.contains(row[0]))
+          start: active.start, updated: updated, child: row[5] == "child",
+          goal: reliableGoals && activeGoals.contains(row[0]), phase: daemon[row[0]] ?? .unverified)
       }
     }
   }

@@ -1,6 +1,8 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  import CryptoKit
+  import Network
   import os
 
   /// A child keeps its slot until waitpid has confirmed that it is gone.
@@ -195,5 +197,80 @@
       }
       slots.reapWhenReady { state(of: pid) == .collected }
     }
+  }
+
+  // The bundled app server uses WebSocket over a private Unix socket. Network's usual HTTP
+  // upgrade needs a URL endpoint. Supply only the local upgrade and let Network frame messages.
+  final class LocalUpgrade: NWProtocolFramerImplementation {
+    static let label = "Codex local status"
+    private let nonce = SymmetricKey(size: .bits128).withUnsafeBytes {
+      Data($0).base64EncodedString()
+    }
+    init(framer: NWProtocolFramer.Instance) {}
+
+    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult {
+      let get =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        + "Sec-WebSocket-Key: \(nonce)\r\nSec-WebSocket-Version: 13\r\n\r\n"
+      framer.writeOutput(data: Data(get.utf8))
+      return .willMarkReady
+    }
+
+    static func accepts(_ response: String, nonce: String) -> Bool {
+      let lines = response.components(separatedBy: "\r\n")
+      guard lines.first == "HTTP/1.1 101 Switching Protocols" else { return false }
+      let challenge = nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+      // RFC 6455 specifies SHA-1 for this protocol constant. It does not authenticate the peer.
+      let answer = Data(Insecure.SHA1.hash(data: Data(challenge.utf8))).base64EncodedString()
+      var fields = [String: String]()
+      for row in lines.dropFirst() where !row.isEmpty {
+        guard let colon = row.firstIndex(of: ":") else { return false }
+        let name = row[..<colon].lowercased()
+        guard fields[name] == nil else { return false }
+        fields[name] = row[row.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      }
+      return fields["upgrade"]?.lowercased() == "websocket"
+        && fields["connection"]?.lowercased() == "upgrade"
+        && fields["sec-websocket-accept"] == answer
+        && fields["sec-websocket-extensions"] == nil && fields["sec-websocket-protocol"] == nil
+    }
+
+    func handleInput(framer: NWProtocolFramer.Instance) -> Int {
+      var valid: Bool?
+      var required = 1
+      _ = framer.parseInput(minimumIncompleteLength: 1, maximumLength: 8192) { buffer, complete in
+        guard let buffer else {
+          valid = false
+          return 0
+        }
+        let bytes = Data(buffer)
+        guard let end = bytes.range(of: Data([13, 10, 13, 10]))?.upperBound else {
+          if complete || buffer.count == 8192 { valid = false }
+          required = buffer.count + 1
+          return 0
+        }
+        valid = Self.accepts(String(decoding: bytes[..<end], as: UTF8.self), nonce: nonce)
+        return end
+      }
+      guard let valid else { return required }
+      guard valid else {
+        framer.markFailed(error: .posix(.EPROTO))
+        return 0
+      }
+      framer.passThroughInput()
+      framer.passThroughOutput()
+      framer.markReady()
+      return 0
+    }
+
+    func handleOutput(
+      framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int,
+      isComplete: Bool
+    ) {
+      framer.markFailed(error: .posix(.EPROTO))
+    }
+    func wakeup(framer: NWProtocolFramer.Instance) {}
+    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+    func cleanup(framer: NWProtocolFramer.Instance) {}
   }
 #endif

@@ -28,6 +28,128 @@ final class ActivityTests: XCTestCase {
 
 #if os(macOS)
   import SQLite3
+
+  extension ActivityTests {
+    func testLocalUpgradeRequiresTheExactWebSocketResponse() {
+      // Public example from RFC 6455, section 1.3.
+      let nonce = Data("the sample nonce".utf8).base64EncodedString()
+      let headers =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        + "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+      XCTAssertTrue(LocalUpgrade.accepts(headers + "\r\n", nonce: nonce))
+      XCTAssertFalse(LocalUpgrade.accepts(headers, nonce: "different"))
+      XCTAssertFalse(LocalUpgrade.accepts(headers + "Upgrade: duplicate\r\n", nonce: nonce))
+      XCTAssertFalse(
+        LocalUpgrade.accepts(headers + "Sec-WebSocket-Extensions: x\r\n", nonce: nonce))
+      XCTAssertFalse(LocalUpgrade.accepts("HTTP/1.1 200 OK\r\n", nonce: nonce))
+    }
+
+    func testLoadedAndActiveFlagsAreRestrictedToTheSameDaemon() throws {
+      let ids = (0..<9).map { _ in UUID().uuidString }
+      let loaded = try DaemonStatus.loaded(
+        JSONSerialization.data(withJSONObject: ["result": ["data": ids]]))
+      XCTAssertEqual(ids, loaded)
+      let types = [
+        "active", "active", "active", "active", "idle", "notLoaded", "systemError", "active",
+        "other",
+      ]
+      let flags = [
+        [], ["waitingOnUserInput"], ["waitingOnApproval"],
+        ["waitingOnApproval", "waitingOnUserInput"], [], [], [], ["newFlag"], [],
+      ]
+      let rows = ids.indices.map { i -> [String: Any] in
+        ["id": ids[i], "status": ["type": types[i], "activeFlags": flags[i]]]
+      }
+      let data = try JSONSerialization.data(withJSONObject: ["result": ["data": rows]])
+      XCTAssertEqual(
+        try DaemonStatus.phases(data, loaded: Set(loaded)),
+        [ids[0]: .working, ids[1]: .input, ids[2]: .approval, ids[3]: .approval])
+      XCTAssertThrowsError(try DaemonStatus.phases(data, loaded: [UUID().uuidString]))
+      var wrong = Set(loaded)
+      wrong.remove(ids[0])
+      wrong.insert(UUID().uuidString)
+      XCTAssertThrowsError(try DaemonStatus.phases(data, loaded: wrong))
+      let duplicate = try JSONSerialization.data(withJSONObject: [
+        "result": ["data": [rows[0], rows[0]]]
+      ])
+      XCTAssertThrowsError(try DaemonStatus.phases(duplicate, loaded: Set(ids)))
+    }
+
+    func testPartialOrMalformedRosterCannotInfluenceActivity() throws {
+      let id = UUID().uuidString
+      for ids in [["bad"], [id, id], (0...100).map { _ in UUID().uuidString }] {
+        let data = try JSONSerialization.data(withJSONObject: ["result": ["data": ids]])
+        XCTAssertThrowsError(try DaemonStatus.loaded(data))
+      }
+      let page = Data(#"{"result":{"data":[],"nextCursor":"more"}}"#.utf8)
+      XCTAssertThrowsError(try DaemonStatus.loaded(page))
+      XCTAssertThrowsError(try DaemonStatus.phases(page, loaded: []))
+    }
+  }
+
+  extension ReaderRecoveryTests {
+    func testOnlyPrivateLocalSocketCanBeConsulted() throws {
+      XCTAssertNil(try LocalStatusSocket.endpoint(root: root))
+      let folder = root.appendingPathComponent("app-server-control")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+      try Data().write(to: folder.appendingPathComponent("app-server-control.sock"))
+      XCTAssertThrowsError(try LocalStatusSocket.endpoint(root: root))
+    }
+
+    @MainActor
+    func testCurrentLocalFlagsAndCloudWorkHaveIndependentLifetimes() async throws {
+      seed(state, "UPDATE threads SET updated_at=unixepoch(),model='gpt-5.5'")
+      let thread = id
+      var phase: LocalPhase? = .working
+      let runtime = try Runtime(
+        root: root, folder: root,
+        settings: Settings(showTokens: false, cloud: true, idleSeconds: 30),
+        cloud: CloudReader { _, _ in CloudActivity(waiting: 1) },
+        daemonRead: { _ in
+          guard let phase else { throw RPCError.timeout }
+          return [thread: phase]
+        })
+      XCTAssertEqual(try runtime.read(elapsed: 0, preview: true).card?.details, "Thinking")
+      phase = .approval
+      let approval = try runtime.read(elapsed: 5, preview: true)
+      XCTAssertEqual(approval.card?.details, "Awaiting approval")
+      XCTAssertEqual(approval.card?.model, "GPT-5.5")
+      XCTAssertTrue(approval.summary.contains("localWaiting=1 localApprovals=1"))
+      XCTAssertFalse(approval.working)
+      phase = .input
+      XCTAssertEqual(try runtime.read(elapsed: 10, preview: true).card?.details, "Awaiting input")
+      phase = nil
+      let lost = try runtime.read(elapsed: 15, preview: true)
+      XCTAssertEqual(lost.card?.details, "Thinking")
+      XCTAssertTrue(lost.summary.contains("degraded=local-status"))
+      XCTAssertTrue(lost.summary.contains("localWaiting=unknown"))
+      phase = .approval
+      XCTAssertTrue(try runtime.read(elapsed: 20, preview: true).working)
+      XCTAssertEqual(try runtime.read(elapsed: 75, preview: true).card?.details, nil)
+    }
+
+    @MainActor
+    func testWaitingParentDoesNotHideWorkingChildrenOrCloudSessions() async throws {
+      seed(
+        state,
+        """
+        UPDATE threads SET updated_at=unixepoch(),model='gpt-5.5';
+        INSERT INTO threads VALUES ('\(other)','gpt-6','',unixepoch(),'subagent',0,1,'');
+        """)
+      seed(history, "INSERT INTO thread_turns VALUES ('\(other)','\(other)',990,'inProgress',10)")
+      let thread = id
+      let runtime = try Runtime(
+        root: root, folder: root, settings: Settings(showTokens: false, cloud: true),
+        cloud: CloudReader { _, _ in CloudActivity(working: ["synthetic-a", "synthetic-b"]) },
+        daemonRead: { _ in [thread: .approval] })
+      let preview = try runtime.read(elapsed: 0, preview: true)
+      XCTAssertEqual(preview.card?.details, "1 subagent · 2 cloud sessions")
+      XCTAssertEqual(preview.card?.model, "GPT-6")
+      XCTAssertTrue(preview.summary.contains("local=1 roots=0 children=1 cloud=2"))
+      XCTAssertTrue(preview.summary.contains("localWaiting=1 localApprovals=1"))
+    }
+  }
+
   final class LocalActivityTests: XCTestCase {
     func testDiscordEcho() throws {
       let details = "Orchestrating 6 agents"

@@ -83,6 +83,11 @@ struct Settings: Codable {
   }
 }
 
+enum LocalPhase: String {
+  case unverified, working, approval, input
+  var waiting: Bool { self == .approval || self == .input }
+}
+
 struct Agent {
   let model: String
   let effort: String
@@ -91,6 +96,7 @@ struct Agent {
   let updated: Int
   var child = false
   var goal = false
+  var phase: LocalPhase = .unverified
   static let levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
   // Configuration may rank an alias but cannot make it a public display string.
@@ -101,7 +107,11 @@ struct Agent {
     "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1", "gpt-5-codex",
     "gpt-5", "gpt-5-mini", "gpt-5-nano",
   ]
-  var remote: Bool { model.isEmpty && action == "Working in the cloud" }
+  private static let cloudAction = "Working in the cloud"
+  static func cloud(start: Int, updated: Int) -> Agent {
+    Agent(model: "", effort: "", action: cloudAction, start: start, updated: updated)
+  }
+  var remote: Bool { model.isEmpty && action == Self.cloudAction }
 
   var label: String {
     guard Self.publicModels.contains(model) else { return "Codex" }
