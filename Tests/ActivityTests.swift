@@ -143,7 +143,8 @@ final class ActivityTests: XCTestCase {
         cloud: CloudReader { _, _ in CloudActivity(working: ["synthetic-a", "synthetic-b"]) },
         daemonRead: { _ in [thread: .approval] })
       let preview = try runtime.read(elapsed: 0, preview: true)
-      XCTAssertEqual(preview.card?.details, "1 subagent · 2 cloud sessions")
+      XCTAssertEqual(preview.card?.details, "Orchestrating 3 agents")
+      XCTAssertTrue(preview.summary.contains("active=3 "))
       XCTAssertEqual(preview.card?.model, "GPT-6")
       XCTAssertTrue(preview.summary.contains("local=1 roots=0 children=1 cloud=2"))
       XCTAssertTrue(preview.summary.contains("localWaiting=1 localApprovals=1"))
