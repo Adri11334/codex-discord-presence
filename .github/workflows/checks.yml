@@ -14,18 +14,26 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Native tests, release build and static checks
+      - name: Native tests, deployment target and static checks
         shell: bash
         run: |
           set -euo pipefail
           swift test
-          swift build -c release
+          swiftc -swift-version 5 -target "$(uname -m)-apple-macosx13.0" -warnings-as-errors -typecheck Sources/*.swift
           swiftc -swift-version 6 -warnings-as-errors -typecheck Sources/*.swift
           xcrun swift-format lint --strict Sources/*.swift Tests/*.swift Package.swift
           for script in *.sh scripts/*.sh; do bash -n "$script"; done
           plutil -lint LaunchAgent.plist
+      - name: Release tests, endurance and isolated service checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRESENCE_ENDURANCE=1 swift test -c release
+          swift build -c release
           bash scripts/test-preview.sh
           bash scripts/test-install.sh
+      - name: AddressSanitizer
+        run: swift test --sanitize address --scratch-path .build/asan
   portable:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -34,5 +42,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: bash scripts/check-history.sh
-      - run: docker build --progress plain .
+      - name: Check contribution and committed history
+        run: |
+          set -euo pipefail
+          bash scripts/test-history.sh
+          bash scripts/check-history.sh --staged
+          bash scripts/check-history.sh
+      - name: Swift 6.2 portable tests
+        run: docker build --progress plain .
+      - name: Swift 5.9.2 portable tests
+        run: >-
+          docker build --progress plain
+          --build-arg SWIFT_IMAGE=swift:5.9.2@sha256:006635153a77dfc9d096dfc954b362d9017f1560d74c357100b50429bf5174c7 .
