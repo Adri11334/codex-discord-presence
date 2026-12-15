@@ -7,6 +7,54 @@ final class CloudScreenTests: XCTestCase {
   private let first = "\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking"
   private let second = "\u{1B}[8;5H☁️ B\u{1B}[9;3HWorking"
 
+  func testOverviewStatesAndDecoratedBranches() throws {
+    let rows = ["Needs input", "Ready", "Inactive", "Error", "Working"].enumerated().map {
+      "\u{1B}[\($0.offset * 3 + 1);7H☁️ R\($0.offset)"
+        + "\u{1B}[\($0.offset * 3 + 2);3H\($0.element)\u{1B}[2m · Working\u{1B}[0m"
+    }
+    let overview = try XCTUnwrap(CloudPolicy.overview(Data(rows.joined().utf8)))
+    XCTAssertEqual(
+      overview, CloudActivity(working: ["R4"], waiting: 1, ready: 1, inactive: 1, errors: 1))
+    for row in rows.dropLast() { XCTAssertEqual(CloudRows.visible(row), []) }
+    let redraw = rows.joined() + "\u{1B}[14;3HNeeds \u{1B}[1minput"
+    XCTAssertEqual(CloudRows.overview(redraw)?.waiting, 2)
+    XCTAssertEqual(CloudRows.visible(redraw), [])
+  }
+
+  func testPartialAndOpeningDoNotCreateIdleOrExtendOldObservation() throws {
+    let row = "\u{1B}[8;5H☁️ B\u{1B}[9;3H"
+    for status in ["Opening…", "Opening… · work", "Needs inp", "Err", "Inac", "Other"] {
+      let sample = try XCTUnwrap(CloudRows.overview(row + status))
+      XCTAssertTrue(sample.partial)
+      XCTAssertNil(sample.labels)
+      var snapshot = CloudSnapshot()
+      snapshot.accept(CloudActivity(working: ["A"]), now: 0)
+      snapshot.accept(sample, now: 130)
+      XCTAssertEqual(snapshot.current(now: 150), ["A"])
+      XCTAssertNil(snapshot.current(now: 151))
+      let positive = try XCTUnwrap(CloudRows.overview(first + row + status))
+      XCTAssertTrue(positive.partial)
+      XCTAssertEqual(positive.working, ["A"])
+      snapshot.accept(positive, now: 160)
+      XCTAssertEqual(snapshot.current(now: 161), ["A"])
+      snapshot.accept(CloudActivity(waiting: 1), now: 165)
+      XCTAssertEqual(snapshot.current(now: 165), [])
+      XCTAssertEqual(snapshot.activity(now: 315)?.waiting, 1)
+      XCTAssertNil(snapshot.activity(now: 316))
+    }
+  }
+
+  func testArbitraryLabelAndBranchContentsCannotCreateCloudRows() {
+    XCTAssertNil(CloudRows.visible("\u{1B}[3;5H● Local ☁️ X\u{1B}[4;3HWorking"))
+    XCTAssertNil(CloudRows.visible("\u{1B}[3;9H☁️ X\u{1B}[4;3HWorking"))
+    XCTAssertNil(CloudRows.visible("\u{1B}[3;9HNo cloud sessions"))
+    XCTAssertEqual(CloudRows.visible(first + " · fix/☁️"), ["A"])
+    let title = "\u{1B}[3;7H☁️\u{1B}[3;9H☁️ X\u{1B}[4;3HWorking"
+    XCTAssertEqual(CloudRows.visible(title), ["☁️ X"])
+    let row = "\u{1B}[3;5H● ☁️ X\u{1B}[4;3HWorking"
+    XCTAssertEqual(CloudRows.visible(row), ["X"])
+  }
+
   func testCloudStatusDetailsPreserveBothActiveRows() {
     let screen = first + " · work" + second
     XCTAssertEqual(CloudPolicy.labels(Data(screen.utf8)), ["A", "B"])
@@ -113,6 +161,31 @@ final class CloudScreenTests: XCTestCase {
   import CryptoKit
 
   extension TransportTests {
+    func testEmptyPrimaryDiagnosticCannotOverridePositionedWorkingRows() throws {
+      try pair { client, peer in
+        try pair { second, producer in
+          let deadline = Deadline(seconds: 2)
+          try deadline.write(Data("No cloud agents\n".utf8), to: peer)
+          try deadline.write(Data("\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking".utf8), to: producer)
+          shutdown(peer, SHUT_WR)
+          shutdown(producer, SHUT_WR)
+          XCTAssertEqual(
+            try CloudReader.screen(fd: client, diagnostics: second, deadline: deadline), ["A"])
+        }
+      }
+    }
+
+    func testCloudTransportKeepsOnlyConfirmedRowsWhenOtherStatusIsOpening() throws {
+      try pair { client, peer in
+        let rows = "\u{1B}[3;5H☁️ A\u{1B}[4;3HWorking\u{1B}[8;5H☁️ B\u{1B}[9;3HOpening…"
+        let deadline = Deadline(seconds: 2)
+        try deadline.write(Data(rows.utf8), to: peer)
+        shutdown(peer, SHUT_WR)
+        let sample = try CloudReader.overview(fd: client, diagnostics: nil, deadline: deadline)
+        XCTAssertEqual(sample, CloudActivity(working: ["A"], incomplete: 1))
+      }
+    }
+
     func testCloudDatesDoNotFollowTheSameLabelAcrossRoots() throws {
       let key = SymmetricKey(size: .bits256)
       let a = CloudReader.identifiers(["A", ""], root: root, key: key)

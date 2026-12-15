@@ -27,8 +27,7 @@
     }
     mutating func send(_ preview: Preview, settings: Settings, elapsed: Int) throws -> String {
       let packet = try preview.packet
-      let active = preview.card.map { $0.details != "Awaiting input" } ?? false
-      let interval = settings.refreshInterval(active: active)
+      let interval = settings.refreshInterval(active: preview.working)
       if preview.card == nil && rpc == nil {
         return "idle " + preview.summary
       }

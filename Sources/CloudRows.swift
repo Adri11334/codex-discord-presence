@@ -8,13 +8,17 @@ enum CloudPolicy {
   static func parse(_ data: Data) -> Int? { labels(data)?.count }
 
   static func labels(_ data: Data) -> [String]? {
+    overview(data)?.labels
+  }
+
+  static func overview(_ data: Data) -> CloudActivity? {
     let clear = data.range(of: Data("\u{1B}[2J".utf8), options: .backwards)?.upperBound
     let range = (clear ?? data.startIndex)..<data.endIndex
     let marker = data.range(of: Data("☁".utf8), in: range)
     var start = max(range.lowerBound, (marker?.lowerBound ?? data.endIndex) - 512)
     while start < data.endIndex, data[start] & 0xC0 == 0x80 { start += 1 }
     guard let frame = String(data: data[start...], encoding: .utf8) else { return nil }
-    return CloudRows.visible(frame)
+    return CloudRows.overview(frame)
   }
 }
 
@@ -49,33 +53,6 @@ enum CloudRows {
     var icon: Int
     var label = Field()
     var state = Field()
-  }
-
-  private enum Activity {
-    case working, inactive, unknown, incomplete
-
-    init(_ text: String) {
-      // The CLI can append context after a middle dot. Only the leading field is a state.
-      let state: String
-      if let separator = text.range(of: " · ") {
-        state = String(text[..<separator.lowerBound])
-      } else if text.isEmpty || text.hasSuffix(" ·") {
-        self = .incomplete
-        return
-      } else {
-        state = text
-      }
-      let inactive = ["Ready", "Failed", "Stopped", "Waiting", "Done"]
-      if state == "Working" {
-        self = .working
-      } else if inactive.contains(state) {
-        self = .inactive
-      } else if "Working".hasPrefix(text) || inactive.contains(where: { $0.hasPrefix(text) }) {
-        self = .incomplete
-      } else {
-        self = .unknown
-      }
-    }
   }
 
   private struct Frame {
@@ -129,12 +106,19 @@ enum CloudRows {
       defer { if fragment.endIndex != text.endIndex { line = 0 } }
       let value = String(fragment)
       let trimmed = value.trimmingCharacters(in: .whitespaces)
-      if rows.isEmpty, trimmed == "No cloud agents" || trimmed == "No cloud sessions" {
+      if rows.isEmpty, line == 0 || column <= 3,
+        trimmed == "No cloud agents" || trimmed == "No cloud sessions"
+      {
         empty = true
         return true
       }
       guard line > 0 else { return true }
-      if let glyph = value.unicodeScalars.firstIndex(of: "☁") {
+      // Only a list icon can open a row. Titles, branch names and the side panel are arbitrary.
+      if rows[line - 1] == nil, let glyph = value.unicodeScalars.firstIndex(of: "☁"),
+        [5, 7].contains(column + value.unicodeScalars[..<glyph].count),
+        value.unicodeScalars[..<glyph].allSatisfy({ " ○●!".unicodeScalars.contains($0) }),
+        rows[line].map({ column <= $0.icon }) ?? true
+      {
         let start = value.unicodeScalars.index(after: glyph)
         let icon = column + value.unicodeScalars[..<glyph].count
         let label = String(value.unicodeScalars[start...].drop(while: { $0 == "\u{FE0F}" }))
@@ -159,28 +143,25 @@ enum CloudRows {
       return true
     }
 
-    func labels() -> [String]? {
-      guard !rows.isEmpty else { return empty ? [] : nil }
-      var result = [String]()
-      var unknown = false
+    func overview() -> CloudActivity? {
+      guard !rows.isEmpty else { return empty ? CloudActivity() : nil }
+      var result = CloudActivity()
       for key in rows.keys.sorted() {
-        guard let row = rows[key], row.state.valid, row.label.valid else { return nil }
-        switch Activity(row.state.trimmed) {
-        case .working:
-          result.append(
-            row.label.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
-              .precomposedStringWithCanonicalMapping)
-        case .inactive: continue
-        case .incomplete: return nil
-        case .unknown: unknown = true
+        guard let row = rows[key], row.state.valid, row.label.valid else {
+          result.incomplete += 1
+          continue
         }
+        result.add(label: row.label.trimmed, status: row.state.trimmed)
       }
-      // An unfamiliar state cannot prove the screen is idle or hide confirmed work.
-      return unknown && result.isEmpty ? nil : result
+      return result
     }
   }
 
   static func visible(_ screen: String) -> [String]? {
+    overview(screen)?.labels
+  }
+
+  static func overview(_ screen: String) -> CloudActivity? {
     var frame = Frame()
     var remaining = screen[...]
     var escaped = false
@@ -194,6 +175,6 @@ enum CloudRows {
       controls += 1
     }
     guard frame.consume(remaining, escaped: escaped) else { return nil }
-    return frame.labels()
+    return frame.overview()
   }
 }
