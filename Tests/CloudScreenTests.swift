@@ -18,6 +18,25 @@ final class CloudScreenTests: XCTestCase {
     }
   }
 
+  func testLatePanelBordersAreSeparateFromLabelsAndStates() {
+    func row(_ n: Int, _ name: String, _ state: String, styled: Bool) -> String {
+      let padded = state.padding(toLength: 32, withPad: " ", startingAt: 0)
+      let border = styled ? "\u{1B}[2m│" : "│"
+      return "\u{1B}[\(n);7H☁️\u{1B}[\(n);9H \(name)\u{1B}[\(n);37H\(border)"
+        + "\u{1B}[\(n + 1);3H\(padded)\u{1B}[\(n + 1);37H\(border)"
+    }
+    let active =
+      row(6, "A", "Working · example", styled: true)
+      + row(10, "B", "Working", styled: false)
+    let idle = row(12, "C", "Ready", styled: false)
+    XCTAssertEqual(CloudPolicy.labels(Data((active + idle).utf8)), ["A", "B"])
+    XCTAssertEqual(CloudRows.visible(idle), [])
+    XCTAssertEqual(CloudRows.visible(row(6, "A│B", "Working", styled: true)), ["A│B"])
+    XCTAssertNil(CloudRows.visible(row(6, "A", "Work", styled: true)))
+    XCTAssertNil(CloudRows.visible(first + "\u{1B}[4;37Hother"))
+    XCTAssertNil(CloudRows.visible(first + "\u{1B}[4;3H│"))
+  }
+
   func testUnknownStateCannotMaskWorkOrConfirmAnEmptyOverview() {
     let unknown = "\u{1B}[8;5H☁️ B\u{1B}[9;3H"
     for state in ["Paused", "WorkingElsewhere", "Not Working", "Working now", "Paused · Working"] {

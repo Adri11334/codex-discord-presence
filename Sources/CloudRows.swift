@@ -30,6 +30,8 @@ enum CloudRows {
     mutating func write(_ text: String, at column: Int, moved: Bool) {
       if moved && column <= origin { self = Field() }
       guard !text.isEmpty else { return }
+      // The panel divider may be painted after the row, across a gap in its own column.
+      if next > 0, column > next, text == "│" { return }
       if origin == 0 { origin = column }
       if moved, next > 0, column != next { valid = false }
       guard valid, value.utf8.count + text.utf8.count <= 1024 else {
