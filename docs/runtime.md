@@ -68,7 +68,9 @@ A partial sample can replace the count with its confirmed working rows. Without 
 
 ### Reading diagnostics
 
-For example, `active=5 local=3 roots=1 children=2 cloud=2 activity=working` means one working local session, two working local children and two working cloud groups. `cloudChildren=unknown` means the number of hidden cloud children is unavailable. The CLI cannot supply an exact combined agent count. `cloudWaiting`, `cloudErrors`, `cloudReady`, `cloudInactive` and `cloudUnknown` count visible rows in the retained sample. `localWaiting` counts verified local requests, including `localApprovals`. An unknown value means the live flags were unavailable or coverage was incomplete. A positive count can be a lower bound when `localUnverified` is nonzero. The activity summary and these counters remain local.
+Discord shows “Orchestrating N agents” when `active` is at least two. The total includes each working local thread once and each visible working cloud group once. For example, `active=5 local=3 roots=1 children=2 cloud=2 activity=working` produces “Orchestrating 5 agents”. The three local threads already include both children. A verified waiting thread contributes zero. If local data is unavailable, the count can still include confirmed cloud work.
+
+`cloudChildren=unknown` means the number of hidden cloud children is unavailable. The CLI cannot supply an exact combined agent count. `cloudWaiting`, `cloudErrors`, `cloudReady`, `cloudInactive` and `cloudUnknown` count visible rows in the retained sample. `localWaiting` counts verified local requests, including `localApprovals`. An unknown value means the live flags were unavailable or coverage was incomplete. A positive count can be a lower bound when `localUnverified` is nonzero. The breakdown stays in the local diagnostics.
 
 A cold preview has no previous card. The service can retain “Ready”, “Inactive”, “Activity paused”, “Activity unavailable”, “Awaiting approval” or “Awaiting input” only after observed work and subject to the idle setting. The previous model and timer remain available during that interval. A verified waiting source can change the model shown for the request.
 

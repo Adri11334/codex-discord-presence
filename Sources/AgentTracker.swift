@@ -63,25 +63,18 @@ struct AgentTracker {
     let model = responding ? waitingAgent ?? agent : agent
     let remote = model.remote || (responding && settings.cloud == true && waitingAgent == nil)
     return Presence(
-      details: Self.details(agents, selected: agent, resting: resting),
+      details: Self.details(count: agents.count, selected: agent, resting: resting),
       model: remote
         ? "Codex Cloud" : model.label, start: min(started, now),
       tokens: settings.showTokens == false ? 0 : total,
       type: settings.activityType ?? .watching)
   }
 
-  private static func details(_ agents: [Agent], selected: Agent, resting: RestingState) -> String {
-    guard !agents.isEmpty else { return resting.details }
-    if agents.count == 1 { return selected.goal ? "Working autonomously" : selected.action }
-    let remote = agents.filter(\.remote).count
-    let children = agents.filter(\.child).count
-    let roots = agents.count - remote - children
-    if remote == 0 && roots == 1 && children > 0 { return "Orchestrating \(agents.count) agents" }
-    if remote == agents.count { return "Working in \(remote) cloud sessions" }
-    let groups = [(roots, "local session"), (children, "subagent"), (remote, "cloud session")]
-    return groups.compactMap { count, noun -> String? in
-      guard count > 0 else { return nil }
-      return "\(count) " + noun + (count > 1 ? "s" : "")
-    }.joined(separator: " · ")
+  private static func details(count: Int, selected: Agent, resting: RestingState) -> String {
+    switch count {
+    case 0: return resting.details
+    case 1: return selected.goal ? "Working autonomously" : selected.action
+    default: return "Orchestrating \(count) agents"
+    }
   }
 }

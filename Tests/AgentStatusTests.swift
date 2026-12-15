@@ -10,25 +10,40 @@ final class AgentStatusTests: XCTestCase {
     model: "gpt-5.4", effort: "low", action: "Writing code", start: 12, updated: 31, child: true)
   private let cloud = Agent.cloud(start: 9, updated: 31)
 
-  func testGroupsDoNotInventRemoteAgents() {
+  func testOrchestrationCountsAllVisibleWorkOnce() {
     var tracker = AgentTracker()
     func card(_ agents: [Agent]) -> Presence? {
       tracker.update(agents, settings: Settings(), now: 50, total: 0, resting: .ready)
     }
     XCTAssertEqual(card([cloud])?.details, "Working in the cloud")
-    XCTAssertEqual(card([cloud, cloud])?.details, "Working in 2 cloud sessions")
+    XCTAssertEqual(card([cloud, cloud])?.details, "Orchestrating 2 agents")
     XCTAssertEqual(card([cloud, cloud])?.model, "Codex Cloud")
-    XCTAssertEqual(card([root, root])?.details, "2 local sessions")
+    XCTAssertEqual(card([root, root])?.details, "Orchestrating 2 agents")
     XCTAssertEqual(card([root, child, child])?.details, "Orchestrating 3 agents")
-    XCTAssertEqual(card([child, child])?.details, "2 subagents")
-    XCTAssertEqual(card([root, root, child])?.details, "2 local sessions · 1 subagent")
-    XCTAssertEqual(card([root, cloud])?.details, "1 local session · 1 cloud session")
+    XCTAssertEqual(card([child, child])?.details, "Orchestrating 2 agents")
+    XCTAssertEqual(card([root, root, child])?.details, "Orchestrating 3 agents")
+    XCTAssertEqual(card([root, cloud])?.details, "Orchestrating 2 agents")
     let mixed = card([cloud, root, child, cloud, child])
-    XCTAssertEqual(mixed?.details, "1 local session · 2 subagents · 2 cloud sessions")
+    XCTAssertEqual(mixed?.details, "Orchestrating 5 agents")
     XCTAssertEqual(mixed?.start, 9)
     XCTAssertEqual(mixed?.model, root.label)
-    XCTAssertEqual(card([cloud, child])?.details, "1 subagent · 1 cloud session")
+    XCTAssertEqual(card([cloud, child])?.details, "Orchestrating 2 agents")
     XCTAssertEqual(card([root])?.start, 10)
+  }
+
+  func testDiscordDetailsFollowTheActiveCountAcrossTransitions() {
+    var tracker = AgentTracker()
+    func details(_ agents: [Agent], at now: Int) -> String? {
+      tracker.update(agents, settings: Settings(), now: now, total: 0, resting: .ready)?
+        .payload["details"] as? String
+    }
+    XCTAssertNil(details([], at: 31))
+    XCTAssertEqual(details([child], at: 32), "Writing code")
+    XCTAssertEqual(details([root, child, cloud, cloud], at: 33), "Orchestrating 4 agents")
+    XCTAssertEqual(details([cloud, cloud, child, root], at: 34), "Orchestrating 4 agents")
+    XCTAssertEqual(details([cloud, cloud], at: 35), "Orchestrating 2 agents")
+    XCTAssertEqual(details([cloud], at: 36), "Working in the cloud")
+    XCTAssertEqual(details([], at: 37), "Ready")
   }
 
   func testOnlyVerifiedWaitingCanSelectAwaitingInput() {
@@ -51,7 +66,7 @@ final class AgentStatusTests: XCTestCase {
       }
       XCTAssertNil(card([], now: 31))
       XCTAssertEqual(card([root], now: 32)?.details, "Researching")
-      XCTAssertEqual(card([cloud, cloud], now: 33)?.details, "Working in 2 cloud sessions")
+      XCTAssertEqual(card([cloud, cloud], now: 33)?.details, "Orchestrating 2 agents")
       XCTAssertEqual(card([], now: 34)?.details, expected)
       XCTAssertEqual(card([], now: 35)?.start, 9)
       XCTAssertNil(card([], now: 64))
@@ -73,14 +88,14 @@ final class AgentStatusTests: XCTestCase {
       let cloud = try runtime.read(elapsed: 0, preview: true)
       XCTAssertTrue(cloud.partial)
       XCTAssertTrue(cloud.summary.contains("local=unavailable"))
-      XCTAssertEqual(cloud.card?.details, "Working in 2 cloud sessions")
+      XCTAssertEqual(cloud.card?.details, "Orchestrating 2 agents")
       XCTAssertEqual(cloud.card?.tokens, 0)
       let local = try Runtime(root: root, folder: root, settings: Settings(cloud: false))
       XCTAssertThrowsError(try local.read(elapsed: 0, preview: true))
       seed(history, "ALTER TABLE thread_turns RENAME COLUMN unrelated TO status")
       let recovered = try runtime.read(elapsed: 5, preview: true)
       XCTAssertFalse(recovered.partial)
-      XCTAssertEqual(recovered.card?.details, "1 local session · 2 cloud sessions")
+      XCTAssertEqual(recovered.card?.details, "Orchestrating 3 agents")
     }
 
     @MainActor
@@ -110,7 +125,8 @@ final class AgentStatusTests: XCTestCase {
           CloudActivity(working: ["synthetic-a", "synthetic-b"], waiting: 1, errors: 2)
         })
       let mixed = try runtime.read(elapsed: 0, preview: true)
-      XCTAssertEqual(mixed.card?.details, "1 local session · 2 cloud sessions")
+      XCTAssertEqual(mixed.card?.details, "Orchestrating 3 agents")
+      XCTAssertTrue(mixed.summary.contains("active=3 "))
       XCTAssertTrue(mixed.working)
       XCTAssertFalse(mixed.partial)
       XCTAssertTrue(mixed.summary.contains("local=1 roots=1 children=0 cloud=2"))
@@ -123,7 +139,7 @@ final class AgentStatusTests: XCTestCase {
       XCTAssertTrue(cloud.partial)
       XCTAssertTrue(cloud.working)
       XCTAssertTrue(cloud.summary.contains("local=unavailable"))
-      XCTAssertEqual(cloud.card?.details, "Working in 2 cloud sessions")
+      XCTAssertEqual(cloud.card?.details, "Orchestrating 2 agents")
       XCTAssertEqual(cloud.card?.model, "Codex Cloud")
       XCTAssertEqual(cloud.card?.tokens, 0)
     }
