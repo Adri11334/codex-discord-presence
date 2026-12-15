@@ -2,6 +2,7 @@ import Foundation
 
 #if os(macOS)
   import Darwin
+  import Darwin.membership
 #else
   import Glibc
 #endif
@@ -10,6 +11,39 @@ import Foundation
 enum PrivateFiles {
   enum Failure: Error { case unsafePath, oversized, unavailable }
 
+  /// macOS can inherit extended grants even under a restrictive umask. Keep existing ACLs intact.
+  private static func ownerOnly(_ fd: Int32) -> Bool {
+    #if os(macOS)
+      guard let list = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+      defer { acl_free(UnsafeMutableRawPointer(list)) }
+      guard acl_valid(list) == 0 else { return false }
+      var index: Int32 = 0
+      var entry: acl_entry_t?
+      while acl_get_entry(list, index, &entry) == 0 {
+        guard let entry else { return false }
+        index += 1
+        var type = ACL_UNDEFINED_TAG
+        guard acl_get_tag_type(entry, &type) == 0 else { return false }
+        if type == ACL_EXTENDED_DENY { continue }
+        guard type == ACL_EXTENDED_ALLOW, let principal = acl_get_qualifier(entry) else {
+          return false
+        }
+        defer { acl_free(principal) }
+        var owner = UUID().uuid
+        let matches = withUnsafeMutableBytes(of: &owner) { bytes in
+          guard let base = bytes.baseAddress else { return false }
+          return mbr_uid_to_uuid(geteuid(), base.assumingMemoryBound(to: UInt8.self)) == 0
+            && memcmp(base, principal, bytes.count) == 0
+        }
+        guard matches else { return false }
+      }
+      // Darwin uses EINVAL for the first index past a valid list.
+      return errno == EINVAL
+    #else
+      return true
+    #endif
+  }
+
   static func prepare(_ directory: URL) throws {
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -17,7 +51,8 @@ enum PrivateFiles {
     guard fd >= 0 else { throw Failure.unsafePath }
     defer { close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_uid == geteuid(), fchmod(fd, 0o700) == 0 else {
+    guard fstat(fd, &info) == 0, info.st_uid == geteuid(), ownerOnly(fd), fchmod(fd, 0o700) == 0
+    else {
       throw Failure.unsafePath
     }
   }
@@ -28,7 +63,7 @@ enum PrivateFiles {
     guard fd >= 0 else { throw Failure.unavailable }
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
-      info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1
+      info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, ownerOnly(fd)
     else {
       close(fd)
       throw Failure.unsafePath
@@ -62,6 +97,7 @@ enum PrivateFiles {
     defer { close(fd) }
     var published = false
     defer { if !published { unlink(temporary.path) } }
+    guard ownerOnly(fd) else { throw Failure.unsafePath }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     try file.write(contentsOf: data)
     guard fchmod(fd, 0o600) == 0, rename(temporary.path, url.path) == 0 else {

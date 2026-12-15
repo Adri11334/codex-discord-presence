@@ -54,3 +54,29 @@ kill -TERM "$service"
 wait "$service"
 [[ "$tick" -lt 100 && ! -e "$config/private-key" ]]
 echo "Idle service and orderly termination verified."
+
+# An inherited allow can coexist with mode 0600. These files contain only synthetic settings.
+acl_home="$sandbox/acl"
+acl_config="$acl_home/.config/codex-discord-presence"
+mkdir -p "$acl_config"
+chmod +a "user:$(id -un) allow read,file_inherit" "$acl_config"
+printf '%s' '{"cloud":false,"showTokens":false}' > "$acl_config/config.json"
+acl_preview() {
+    env -i HOME="$acl_home" CFFIXED_USER_HOME="$acl_home" CODEX_HOME="$data" \
+        PATH=/usr/bin:/bin "$bin" --status >"$sandbox/acl-output" 2>"$sandbox/acl-error"
+}
+acl_preview
+acl_home="$sandbox/acl-group"
+acl_config="$acl_home/.config/codex-discord-presence"
+mkdir -p "$acl_config"
+chmod +a "group:staff allow read,file_inherit" "$acl_config"
+printf '%s' '{"cloud":false,"showTokens":false}' > "$acl_config/config.json"
+chmod 600 "$acl_config/config.json"
+[[ "$(stat -f %Lp "$acl_config/config.json")" = 600 ]]
+if acl_preview; then
+    echo "Expected a private settings error for the inherited group permission."
+    exit 1
+else
+    [[ $? = 78 && ! -s "$sandbox/acl-output" ]]
+fi
+echo "Inherited ACL checks passed."
