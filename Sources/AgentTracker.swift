@@ -61,11 +61,10 @@ struct AgentTracker {
     guard let agent = last, let started else { return nil }
     let responding = agents.isEmpty && (resting == .waiting || resting == .approval)
     let model = responding ? waitingAgent ?? agent : agent
-    let remote = model.remote || (responding && settings.cloud == true && waitingAgent == nil)
+    let unknownRequest = responding && settings.cloud == true && waitingAgent == nil
     return Presence(
       details: Self.details(count: agents.count, selected: agent, resting: resting),
-      model: remote
-        ? "Codex Cloud" : model.label, start: min(started, now),
+      model: unknownRequest ? "Codex" : model.label, start: min(started, now),
       tokens: settings.showTokens == false ? 0 : total,
       type: settings.activityType ?? .watching)
   }

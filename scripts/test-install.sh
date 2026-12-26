@@ -76,6 +76,7 @@ binary="$HOME/Library/Application Support/CodexDiscordPresence/CodexPresence"
 export EXPECTED_ROOT="$(cd "$CODEX_HOME" && pwd -P)" EXPECTED_BADGE=0
 bash install.sh
 [[ -x "$binary" && -f "$HOME/mock.running" ]]
+[[ "$(plutil -extract ProcessType raw -o - "$plist")" = Standard ]]
 [[ "$(plutil -extract EnvironmentVariables.PRESENCE_LEGACY_BADGE raw -o - "$plist")" = 0 ]]
 [[ "$(stat -f %Lp "$plist")" = 600 && "$(stat -f %Lp "$binary")" = 700 ]]
 printf '\n# prior build\n' >> "$binary"
@@ -133,6 +134,8 @@ bash install.sh
 # Match the unversioned installer, before either Umask or the badge marker existed.
 plutil -remove EnvironmentVariables.PRESENCE_LEGACY_BADGE "$plist"
 plutil -remove Umask "$plist"
+preserved unknown-service
+plutil -replace ProcessType -string Background "$plist"
 export EXPECTED_BADGE=1
 for scenario in preview disabled-query before-stop after-stop copy bootstrap stale; do
     preserved "$scenario"
@@ -148,6 +151,7 @@ EXPECTED_ROOT="" CODEX_HOME="" bash install.sh
 if plutil -type EnvironmentVariables.CODEX_HOME "$plist" >/dev/null 2>&1; then exit 1; fi
 plutil -remove EnvironmentVariables "$plist"
 plutil -remove Umask "$plist"
+plutil -replace ProcessType -string Background "$plist"
 EXPECTED_ROOT="" bash install.sh
 [[ "$(plutil -extract EnvironmentVariables.PRESENCE_LEGACY_BADGE raw -o - "$plist")" = 1 ]]
 touch "$cfg/other-file"

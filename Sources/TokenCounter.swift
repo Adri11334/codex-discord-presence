@@ -79,7 +79,7 @@ struct TokenCounter {
   }
 
   mutating func refresh(
-    now: Int, elapsed: Int? = nil, scope: String = "",
+    now: Int, elapsed: Int? = nil, scope: String = "", refreshLead: Int = 0,
     confirm: () throws -> Void = {}, fetch: () throws -> Int
   ) throws {
     let clock = elapsed ?? now
@@ -111,7 +111,8 @@ struct TokenCounter {
     }
     try confirm()
     retry = 60
-    nextRead = clock + Self.lifetimeSeconds
+    let lead = min(max(0, refreshLead), Self.lifetimeSeconds - 1)
+    nextRead = clock + (Self.lifetimeSeconds - lead)
     let fresh = Snapshot(total: total, fetchedAt: now, scope: scope)
     snapshot = fresh
     source = "account"

@@ -4,6 +4,7 @@ struct CloudStarts {
   struct Entry: Codable, Equatable {
     let start: Int
     var seen: Int
+    var absent: Bool?
   }
   static let limit = 512
   private var dates: [String: Entry] = [:]
@@ -36,14 +37,21 @@ struct CloudStarts {
   }
 
   mutating func resolve(_ keys: [String]?, now: Int, save: Bool) throws -> [Int] {
-    let age = keys == nil ? 86400 : 300
-    var next = dates.filter { $0.value.seen <= now && now - $0.value.seen <= age }
     let current = keys ?? []
     let occurrences = Dictionary(grouping: current, by: { $0 })
+    var next = dates.filter { key, entry in
+      let missing = entry.absent == true || (keys != nil && occurrences[key] == nil)
+      return entry.seen <= now && now - entry.seen <= (missing ? 300 : 86400)
+    }
+    // A verified empty overview ends this run. Omission of one row may just be pagination.
+    if keys?.isEmpty == true { next.removeAll() }
+    if keys != nil {
+      for key in next.keys where occurrences[key] == nil { next[key]?.absent = true }
+    }
     let starts = current.map { key -> Int in
       guard !key.isEmpty, key.utf8.count <= 64, occurrences[key]?.count == 1 else { return now }
       let start = next[key]?.start ?? now
-      if next[key] == nil || now - (next[key]?.seen ?? 0) >= 60 {
+      if next[key] == nil || next[key]?.absent == true || now - (next[key]?.seen ?? 0) >= 60 {
         next[key] = Entry(start: start, seen: now)
       }
       return start

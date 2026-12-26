@@ -41,8 +41,8 @@
       XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
     }
 
-    func read(_ db: CodexReader) throws -> [Agent] {
-      try db.sessions(now: 1000, settings: Settings(), desktopLaunch: 900)
+    func read(_ db: CodexReader, now: Int = 1000) throws -> [Agent] {
+      try db.sessions(now: now, settings: Settings(), desktopLaunch: 900)
     }
 
     func event(_ type: String, _ n: Int, _ token: String) -> Data {
@@ -123,6 +123,7 @@
     }
 
     func testRosterDoesNotReviveAndNewStartUsesOwnData() throws {
+      seed(state, "UPDATE threads SET created_at=100")
       seed(history, "UPDATE thread_turns SET status='completed'")
       seed(
         roster,
@@ -132,8 +133,67 @@
       XCTAssertTrue(try read(db).isEmpty)
       try event("task_started", 11, other).write(to: journal)
       XCTAssertEqual(try read(db).first?.start, 1000)
+      XCTAssertEqual(try read(db, now: 1001).first?.start, 1000)
       seed(history, "INSERT INTO thread_turns VALUES ('\(id)','\(other)',999,'inProgress',12)")
+      XCTAssertEqual(try read(db, now: 1002).first?.start, 999)
+    }
+
+    func testIndexedStartTracksCurrentTurnOnAnOlderThread() throws {
+      seed(state, "UPDATE threads SET created_at=100")
+      let db = try CodexReader(root: root)
+      XCTAssertEqual(try read(db).first?.start, 980)
+      seed(history, "INSERT INTO thread_turns VALUES ('\(id)','\(other)',1002,'inProgress',11)")
+      XCTAssertEqual(try read(db, now: 1003).first?.start, 1002)
+      seed(state, "UPDATE threads SET updated_at=1004")
+      XCTAssertEqual(try read(db, now: 1004).first?.start, 1002)
+    }
+
+    func testUnidentifiedJournalStartUsesIndependentFallbackForEachOrdinal() throws {
+      seed(state, "UPDATE threads SET created_at=100")
+      let first = event("task_started", 11, "unidentified")
+      try first.write(to: journal)
+      let db = try CodexReader(root: root)
       XCTAssertEqual(try read(db).first?.start, 1000)
+      XCTAssertEqual(try read(db, now: 1002).first?.start, 1000)
+      try (first + event("task_started", 12, "unidentified")).write(to: journal, options: .atomic)
+      XCTAssertEqual(try read(db, now: 1003).first?.start, 1003)
+    }
+
+    func testJournalUsesValidTurnTimestampsBeforeIndexing() throws {
+      seed(state, "UPDATE threads SET created_at=100")
+      func start(_ n: Int, payloadTime: String, recordedAt: String) throws {
+        let line = """
+          {"type":"event_msg","ordinal":\(n),"timestamp":\(recordedAt),"payload":{"type":"task_started","started_at":\(payloadTime),"turn_id":"\(other)"}}
+          """
+        try Data((line + "\n").utf8).write(to: journal, options: .atomic)
+      }
+      let db = try CodexReader(root: root)
+      try start(11, payloadTime: "992", recordedAt: #""1970-01-01T00:16:35.987Z""#)
+      XCTAssertEqual(try read(db).first?.start, 992)
+      try start(12, payloadTime: #""invalid""#, recordedAt: #""1970-01-01T00:16:35.987Z""#)
+      XCTAssertEqual(try read(db).first?.start, 995)
+      try start(13, payloadTime: "2000", recordedAt: #""1970-01-01T00:16:36Z""#)
+      XCTAssertEqual(try read(db).first?.start, 996)
+      try event("task_complete", 14, other).write(to: journal, options: .atomic)
+      XCTAssertTrue(try read(db).isEmpty)
+      try start(15, payloadTime: "{}", recordedAt: "false")
+      XCTAssertEqual(try read(db, now: 1001).first?.start, 1001)
+    }
+
+    func testRosterFallbackRetainsStartUntilActivityEnds() throws {
+      seed(history, "DELETE FROM thread_turns")
+      seed(
+        roster,
+        "CREATE TABLE active_chat_turns(thread_id,observed_at_ms); INSERT INTO active_chat_turns VALUES ('\(id)',990000)"
+      )
+      let db = try CodexReader(root: root)
+      XCTAssertEqual(try read(db).first?.start, 990)
+      seed(roster, "UPDATE active_chat_turns SET observed_at_ms=1001000")
+      XCTAssertEqual(try read(db, now: 1002).first?.start, 990)
+      seed(roster, "DELETE FROM active_chat_turns")
+      XCTAssertTrue(try read(db, now: 1003).isEmpty)
+      seed(roster, "INSERT INTO active_chat_turns VALUES ('\(id)',910000)")
+      XCTAssertEqual(try read(db, now: 1004).first?.start, 1004)
     }
 
     func testSnapshotRetriesWhenWriterAdvances() throws {

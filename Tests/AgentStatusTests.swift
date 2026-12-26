@@ -15,9 +15,10 @@ final class AgentStatusTests: XCTestCase {
     func card(_ agents: [Agent]) -> Presence? {
       tracker.update(agents, settings: Settings(), now: 50, total: 0, resting: .ready)
     }
-    XCTAssertEqual(card([cloud])?.details, "Working in the cloud")
+    XCTAssertEqual(card([cloud])?.details, "Working")
     XCTAssertEqual(card([cloud, cloud])?.details, "Orchestrating 2 agents")
-    XCTAssertEqual(card([cloud, cloud])?.model, "Codex Cloud")
+    XCTAssertEqual(card([cloud, cloud])?.model, "Codex")
+    XCTAssertEqual(card([cloud, cloud])?.payload["state"] as? String, "Codex")
     XCTAssertEqual(card([root, root])?.details, "Orchestrating 2 agents")
     XCTAssertEqual(card([root, child, child])?.details, "Orchestrating 3 agents")
     XCTAssertEqual(card([child, child])?.details, "Orchestrating 2 agents")
@@ -27,8 +28,24 @@ final class AgentStatusTests: XCTestCase {
     XCTAssertEqual(mixed?.details, "Orchestrating 5 agents")
     XCTAssertEqual(mixed?.start, 9)
     XCTAssertEqual(mixed?.model, root.label)
+    XCTAssertEqual(mixed?.payload["state"] as? String, "GPT-5.5 · Medium")
+    XCTAssertEqual(card([cloud, child])?.payload["state"] as? String, "GPT-5.4 · Low")
     XCTAssertEqual(card([cloud, child])?.details, "Orchestrating 2 agents")
     XCTAssertEqual(card([root])?.start, 10)
+  }
+
+  func testLocalAndCloudChildrenOnlyAppearInTheCombinedTotal() throws {
+    var tracker = AgentTracker()
+    let remoteChild = Agent.cloud(start: 11, updated: 31, child: true)
+    let agents = [root, child, cloud, remoteChild]
+    let card = try XCTUnwrap(tracker.update(agents, settings: Settings(), now: 50, total: 0))
+    XCTAssertEqual(card.payload["details"] as? String, "Orchestrating 4 agents")
+    XCTAssertEqual(card.payload["state"] as? String, "GPT-5.5 · Medium")
+    let data = try JSONSerialization.data(withJSONObject: card.payload)
+    XCTAssertFalse(String(decoding: data, as: UTF8.self).lowercased().contains("subagent"))
+    let remote = tracker.update([cloud, remoteChild], settings: Settings(), now: 51, total: 0)
+    XCTAssertEqual(remote?.payload["details"] as? String, "Orchestrating 2 agents")
+    XCTAssertEqual(remote?.payload["state"] as? String, "Codex")
   }
 
   func testDiscordDetailsFollowTheActiveCountAcrossTransitions() {
@@ -42,7 +59,7 @@ final class AgentStatusTests: XCTestCase {
     XCTAssertEqual(details([root, child, cloud, cloud], at: 33), "Orchestrating 4 agents")
     XCTAssertEqual(details([cloud, cloud, child, root], at: 34), "Orchestrating 4 agents")
     XCTAssertEqual(details([cloud, cloud], at: 35), "Orchestrating 2 agents")
-    XCTAssertEqual(details([cloud], at: 36), "Working in the cloud")
+    XCTAssertEqual(details([cloud], at: 36), "Working")
     XCTAssertEqual(details([], at: 37), "Ready")
   }
 
@@ -111,7 +128,8 @@ final class AgentStatusTests: XCTestCase {
       let waiting = try runtime.read(elapsed: 5, preview: true)
       XCTAssertFalse(waiting.working)
       XCTAssertEqual(waiting.card?.details, "Awaiting input")
-      XCTAssertEqual(waiting.card?.model, "Codex Cloud")
+      XCTAssertEqual(waiting.card?.model, "Codex")
+      XCTAssertEqual(waiting.card?.payload["state"] as? String, "Codex")
       XCTAssertTrue(waiting.summary.contains("optional-db"))
     }
 
@@ -140,7 +158,8 @@ final class AgentStatusTests: XCTestCase {
       XCTAssertTrue(cloud.working)
       XCTAssertTrue(cloud.summary.contains("local=unavailable"))
       XCTAssertEqual(cloud.card?.details, "Orchestrating 2 agents")
-      XCTAssertEqual(cloud.card?.model, "Codex Cloud")
+      XCTAssertEqual(cloud.card?.model, "Codex")
+      XCTAssertEqual(cloud.card?.payload["state"] as? String, "Codex")
       XCTAssertEqual(cloud.card?.tokens, 0)
     }
 

@@ -208,9 +208,19 @@ final class PresenceTests: XCTestCase {
       let db = try CodexReader(root: path)
       let active = try db.sessions(now: 500, settings: Settings())
       XCTAssertEqual(active.count, 2)
-      XCTAssertEqual(active.map(\.start), [100, 100])
+      XCTAssertEqual(active.map(\.start), [410, 410])
       XCTAssertEqual(active.filter(\.child).map(\.action), ["Running tests"])
       XCTAssertEqual(active.filter(\.goal).count, 1)
+      seed(
+        "thread_history_1.sqlite",
+        """
+        DELETE FROM thread_turns WHERE thread_id='\(ids[1])';
+        ALTER TABLE thread_items ADD COLUMN created_at_ms;
+        INSERT INTO thread_items VALUES ('\(ids[0])','\(ids[0])',2,'subAgentActivity',
+          '{"agentThreadId":"\(ids[1])","kind":"started"}',453002);
+        """)
+      let provisional = try db.sessions(now: 501, settings: Settings())
+      XCTAssertEqual(provisional.filter(\.child).map(\.start), [453])
     }
   }
 #endif

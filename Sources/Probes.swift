@@ -38,7 +38,7 @@
         return true
       }
       guard ready else { return false }
-      DispatchQueue.global(qos: .utility).async { [self] in
+      DispatchQueue.global(qos: .default).async { [self] in
         let result = Result { try operation() }
         state.withLock { state in
           state.result = result
@@ -63,6 +63,7 @@
     private var snapshot = CloudSnapshot()
     private let probe = Probe<CloudActivity>()
     private(set) var degraded = false
+    private(set) var failure = "none"
 
     func poll(root: URL, key: SymmetricKey, elapsed: Int, localActive: Bool) -> CloudActivity? {
       if let result = probe.take() {
@@ -70,15 +71,25 @@
         case .success(let sample):
           snapshot.accept(sample, now: last ?? elapsed)
           degraded = sample.partial
-        case .failure:
+          failure = sample.partial ? "partial" : "none"
+        case .failure(let error):
           // Keep the original sample time. A partial redraw cannot extend the snapshot.
           degraded = true
+          switch error {
+          case RPCError.timeout: failure = "timeout"
+          case CLIProcess.Failure.invalidBinary: failure = "binary"
+          case CLIProcess.Failure.busy: failure = "busy"
+          case CLIProcess.Failure.launch: failure = "launch"
+          case TokenCounter.Failure.invalidReply: failure = "overview"
+          default: failure = "transport"
+          }
         }
       }
       let current = snapshot.activity(now: elapsed)
-      let interval = CloudPolicy.interval(
+      let normal = CloudPolicy.interval(
         localActive: localActive || degraded || (current?.waiting ?? 0) > 0,
         remote: current?.working.count)
+      let interval = current?.turns == nil ? normal : (current?.count == 0 ? 60 : 25)
       if last.map({ elapsed - $0 >= interval }) ?? true {
         if probe.start({ [read] in try read(root, key) }) { last = elapsed }
       }
@@ -86,8 +97,9 @@
     }
 
     static func sample(root: URL, key: SymmetricKey) throws -> CloudActivity {
-      try CLIProcess.run(root: root, terminal: true, seconds: 20) { fd, errors, deadline in
+      try CLIProcess.run(root: root, terminal: true, seconds: 40) { fd, errors, deadline in
         var result = try overview(fd: fd, diagnostics: errors, deadline: deadline)
+        result.grouped = true
         result.working = identifiers(result.working, root: root, key: key)
         return result
       }

@@ -6,6 +6,6 @@
   <key>Umask</key><integer>63</integer>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ProcessType</key><string>Background</string>
+<key>ProcessType</key><string>Standard</string>
   <key>ThrottleInterval</key><integer>20</integer>
 </dict></plist>

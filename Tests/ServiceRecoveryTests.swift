@@ -20,7 +20,7 @@
     @MainActor
     func testRealCycleSeparatesDiskFailureClientLossAndPartialRead() async throws {
       seed(state, "UPDATE threads SET updated_at=unixepoch()")
-      let settings = Settings(showTokens: false, cloud: false)
+      let settings = Settings(showTokens: false, cloud: false, idleSeconds: 0)
       let runtime = try Runtime(root: root, folder: root, settings: settings)
       let channel = TestConnection()
       var attempts = 0
@@ -60,13 +60,23 @@
       runtime.db.cycleBudget = 0
       XCTAssertEqual(cycle.tick(elapsed: 65), 5)
       XCTAssertTrue(try XCTUnwrap(statuses.last).contains("partial local-budget"))
-      XCTAssertEqual(channel.sends.last, false)
+      XCTAssertTrue(try XCTUnwrap(statuses.last).contains("localHeldSeconds=5"))
+      XCTAssertEqual(channel.sends, [true, true])
       runtime.db.cycleBudget = 2
       XCTAssertEqual(cycle.tick(elapsed: 70), 5)
+      XCTAssertEqual(channel.sends.last, true)
+      XCTAssertEqual(attempts, 3)
+      runtime.db.cycleBudget = 0
+      XCTAssertEqual(cycle.tick(elapsed: 86), 5)
+      XCTAssertEqual(channel.sends.last, false)
+      runtime.db.cycleBudget = 2
+      XCTAssertEqual(cycle.tick(elapsed: 91), 5)
       XCTAssertEqual(channel.sends.last, true)
       XCTAssertEqual(attempts, 4)
       full = true
       XCTAssertEqual(cycle.tick(elapsed: 120), 5)
+      XCTAssertEqual(reports, 1)
+      XCTAssertEqual(cycle.tick(elapsed: 136), 5)
       XCTAssertEqual(reports, 2)
       XCTAssertEqual(attempts, 4)
       cycle.clear()

@@ -30,7 +30,8 @@ extension Settings {
     }
 
     func sessions(
-      now: Int, settings: Settings, desktopLaunch: Int? = nil, daemon: DaemonStatus.Activity = [:]
+      now: Int, settings: Settings, desktopLaunch: Int? = nil, daemon: DaemonStatus.Activity = [:],
+      livePolling: Bool = false, refreshTime: (() -> Int)? = nil
     ) throws -> [Agent] {
       guard (0..<100_000_000_000).contains(now) else { throw DatabaseError.invalidValue }
       let deadline = ProcessInfo.processInfo.systemUptime + cycleBudget
@@ -40,14 +41,16 @@ extension Settings {
       partial = false
       statements = 0
       var result = [Agent]()
-      for attempt in 0...1 {
+      // Reopen both stores on contention. All attempts share the time and journal budgets.
+      let retries = livePolling ? 5 : 1
+      for attempt in 0...retries {
         do {
           unavailable.removeAll()
           result = try read(
             now: now, settings: settings, launch: desktopLaunch, deadline: deadline,
-            finalAttempt: attempt == 1, daemon: daemon)
+            finalAttempt: attempt >= 1, daemon: daemon, refreshTime: refreshTime)
           break
-        } catch DatabaseError.changed where attempt == 0 {
+        } catch DatabaseError.changed where attempt < retries {
           continue
         } catch DatabaseError.changed, DatabaseError.budget {
           partial = true
@@ -59,7 +62,7 @@ extension Settings {
 
     private func read(
       now: Int, settings: Settings, launch: Int?, deadline: TimeInterval, finalAttempt: Bool,
-      daemon: DaemonStatus.Activity
+      daemon: DaemonStatus.Activity, refreshTime: (() -> Int)?
     ) throws -> [Agent] {
       let state = try DB(root.appendingPathComponent("state_5.sqlite"), deadline: deadline)
       let history = try DB(
@@ -67,6 +70,10 @@ extension Settings {
       defer { statements += history.statementCount + state.statementCount }
       let stateVersion = try state.version()
       let historyVersion = try history.version()
+      // Validation and a failed first attempt may span a second boundary. A thread updated
+      // before this snapshot must not be excluded by the previous attempt's clock.
+      let now = refreshTime?() ?? now
+      guard (0..<100_000_000_000).contains(now) else { throw DatabaseError.invalidValue }
       let goalFile = "goals_1.sqlite"
       let rosterFile = "sqlite/codex.db"
       var goals = optional.select(

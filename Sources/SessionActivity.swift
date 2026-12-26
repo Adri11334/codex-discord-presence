@@ -10,7 +10,13 @@ import Foundation
       var exactStartMS: Int? = nil
       let journalStart: Bool
     }
-    private var fallback: [String: (id: String?, start: Int)] = [:]
+    private enum TurnIdentity: Equatable {
+      case known(UUID)
+      case indexed(Int)
+      case journal(Int)
+      case roster
+    }
+    private var fallback: [String: (turn: TurnIdentity, start: Int)] = [:]
     let journal: Journal
     private(set) var incomplete = false
     init(root: URL) { journal = Journal(root: root) }
@@ -46,8 +52,13 @@ import Foundation
       journal.prune(seen)
     }
 
-    static func seconds(_ value: String, now: Int) -> Int? {
-      guard var date = Int(value), date > 0 else { return nil }
+    private static func seconds(_ value: String, now: Int) -> Int? {
+      Int(value).flatMap { seconds($0, now: now) }
+    }
+
+    private static func seconds(_ value: Int, now: Int) -> Int? {
+      guard value > 0 else { return nil }
+      var date = value
       if date >= 100_000_000_000 { date /= 1_000 }
       return date <= now ? date : nil
     }
@@ -57,16 +68,20 @@ import Foundation
       let indexed = turn?[2] == "inProgress"
       let event = try journal.read(id: id, path: row[6], deep: !indexed)
       let ordinal = turn.flatMap { Int($0[3]) } ?? -1
+      let newer = event.flatMap { $0.ordinal > ordinal ? $0 : nil }
       let activeID: String?
+      let anonymousTurn: TurnIdentity
       var rosterOnly = false
-      if let event, event.ordinal > ordinal {
+      if let event = newer {
         guard event.running else {
           fallback[id] = nil
           return nil
         }
         activeID = event.payload.turnID
+        anonymousTurn = .journal(event.ordinal)
       } else if indexed {
         activeID = turn?[0]
+        anonymousTurn = .indexed(ordinal)
       } else {
         guard let observed, event?.running != false else {
           fallback[id] = nil
@@ -82,18 +97,25 @@ import Foundation
           }
         }
         activeID = nil
+        anonymousTurn = .roster
         rosterOnly = true
       }
-      let validID = activeID.flatMap {
-        $0.utf8.count == 36 && UUID(uuidString: $0) != nil ? $0 : nil
-      }
-      let created = Self.seconds(row[4], now: now)
+      let uuid = activeID.flatMap { $0.utf8.count == 36 ? UUID(uuidString: $0) : nil }
+      let validID = uuid == nil ? nil : activeID
       let matching = indexed && validID != nil && turn?[0] == validID
       let indexedStart = matching ? turn.flatMap { Self.seconds($0[1], now: now) } : nil
       let raw = indexedStart == nil ? nil : turn.flatMap { Int($0[1]) }
-      let previous = fallback[id].flatMap { $0.id == validID ? $0.start : nil }
-      let start = created ?? previous ?? indexedStart ?? now
-      fallback[id] = (validID, start)
+      let journalStart = newer.flatMap { event in
+        event.payload.startedAt.flatMap { Self.seconds($0, now: now) }
+          ?? event.recordedAt.flatMap { $0 > 0 && $0 <= now ? $0 : nil }
+      }
+      let clockTurn = uuid.map(TurnIdentity.known) ?? anonymousTurn
+      let previous = fallback[id].flatMap { $0.turn == clockTurn ? $0.start : nil }
+      let rosterStart = observed.flatMap {
+        rosterOnly && $0 > 0 && $0 <= now && now - $0 <= 30 ? $0 : nil
+      }
+      let start = min(now, indexedStart ?? journalStart ?? previous ?? rosterStart ?? now)
+      fallback[id] = (clockTurn, start)
       return Active(
         turn: validID, start: start, rosterOnly: rosterOnly, turnStart: indexedStart ?? observed,
         exactStartMS: raw.flatMap { $0 >= 100_000_000_000 ? $0 : nil },

@@ -18,6 +18,7 @@ struct Settings: Codable {
   var applicationID: String?
   var showTokens: Bool?
   var cloud: Bool?
+  var cloudDetails: Bool?
   var refreshSeconds: Int?
   func refreshInterval(active: Bool) -> Int {
     active ? min(60, max(10, refreshSeconds ?? 45)) : 45
@@ -60,7 +61,7 @@ struct Settings: Codable {
     }
     let keys: Set<String> = [
       "version", "activityType", "applicationID", "showTokens", "cloud", "refreshSeconds",
-      "priority", "idleSeconds", "staleSeconds",
+      "priority", "idleSeconds", "staleSeconds", "cloudDetails",
     ]
     guard keys.isSuperset(of: object.keys) else { throw Invalid.unknownKey }
     guard !object.values.contains(where: { $0 is NSNull }) else { throw Invalid.invalidValue }
@@ -107,11 +108,14 @@ struct Agent {
     "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1", "gpt-5-codex",
     "gpt-5", "gpt-5-mini", "gpt-5-nano",
   ]
-  private static let cloudAction = "Working in the cloud"
-  static func cloud(start: Int, updated: Int) -> Agent {
-    Agent(model: "", effort: "", action: cloudAction, start: start, updated: updated)
+  var remote = false
+  static func cloud(
+    start: Int, updated: Int, child: Bool = false, model: String = "", effort: String = ""
+  ) -> Agent {
+    Agent(
+      model: model, effort: effort, action: "Working", start: start, updated: updated,
+      child: child, phase: .working, remote: true)
   }
-  var remote: Bool { model.isEmpty && action == Self.cloudAction }
 
   var label: String {
     guard Self.publicModels.contains(model) else { return "Codex" }

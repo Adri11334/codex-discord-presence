@@ -1,7 +1,14 @@
 import Foundation
 
-/// One cloud glyph is a conversation group. The TUI never enumerates its children.
+/// A sample contains either verified turns or the coarser terminal rows, never both.
 struct CloudActivity: Equatable, Sendable {
+  struct Work: Equatable, Sendable {
+    let start: Int
+    let updated: Int
+    let child: Bool
+    let model: String
+    let effort: String
+  }
   var working = [String]()
   var waiting = 0
   var ready = 0
@@ -9,6 +16,12 @@ struct CloudActivity: Equatable, Sendable {
   var errors = 0
   var unknown = 0
   var incomplete = 0
+  var turns: [Work]?
+  var grouped = false
+  var issue: String?
+  var requests = 0
+  var downloadKB = 0
+  var count: Int { turns?.count ?? working.count }
 
   var partial: Bool { unknown > 0 || incomplete > 0 }
   var labels: [String]? {
@@ -53,14 +66,14 @@ struct CloudSnapshot {
   private var checkedAt = 0
 
   mutating func accept(_ sample: CloudActivity, now: Int) {
-    guard !sample.partial || !sample.working.isEmpty else { return }
+    guard !sample.partial || sample.count > 0 else { return }
     last = sample
     checkedAt = now
   }
 
   func activity(now: Int) -> CloudActivity? {
     guard let last, now >= checkedAt else { return nil }
-    let ttl = last.working.isEmpty && last.waiting == 0 ? 210 : 150
+    let ttl = last.turns == nil ? (last.working.isEmpty && last.waiting == 0 ? 210 : 150) : 75
     return now - checkedAt <= ttl ? last : nil
   }
 

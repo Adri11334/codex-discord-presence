@@ -52,9 +52,11 @@
         UPDATE threads SET updated_at=\((now - 300) * 1000 + 800),created_at=\((now - 360) * 1000);
         UPDATE threads SET updated_at=\(now - 1) WHERE id='\(other)';
         """)
+      seed(history, "UPDATE thread_turns SET started_at=\((now - 350) * 1000 + 500)")
+      seed(history, "UPDATE thread_turns SET started_at=\(now - 10) WHERE thread_id='\(other)'")
       let agents = try current()
       XCTAssertEqual(agents.map(\.updated), [now - 1, now - 300])
-      XCTAssertEqual(agents.map(\.start), [now - 360, now - 360])
+      XCTAssertEqual(agents.map(\.start), [now - 10, now - 350])
       seed(state, "UPDATE threads SET updated_at=\(now * 1000 + 999)")
       XCTAssertEqual(try current().map(\.updated), [now, now])
     }
@@ -121,12 +123,12 @@
       func desktop(_ launch: Int) throws -> [Agent] {
         try db.sessions(now: 7200, settings: Settings(), desktopLaunch: launch)
       }
-      XCTAssertEqual(try desktop(900).map(\.start), [25])
+      XCTAssertEqual(try desktop(900).map(\.start), [980])
       XCTAssertTrue(try desktop(901).isEmpty)
       seed(roster, "UPDATE active_chat_turns SET observed_at_ms=7201000")
       XCTAssertTrue(try desktop(901).isEmpty)
       seed(roster, "UPDATE active_chat_turns SET observed_at_ms=7100000")
-      XCTAssertEqual(try desktop(901).map(\.start), [25])
+      XCTAssertEqual(try desktop(901).map(\.start), [980])
       seed(history, "UPDATE thread_turns SET status='completed'")
       XCTAssertTrue(try desktop(901).isEmpty)
     }

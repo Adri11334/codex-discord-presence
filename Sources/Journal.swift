@@ -8,12 +8,50 @@
       let type: String
       let ordinal: Int
       let payload: Payload
+      let recordedAt: Int?
+
+      enum CodingKeys: String, CodingKey {
+        case type, ordinal, payload, timestamp
+      }
+
+      init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        type = try fields.decode(String.self, forKey: .type)
+        ordinal = try fields.decode(Int.self, forKey: .ordinal)
+        payload = try fields.decode(Payload.self, forKey: .payload)
+        if payload.type == "task_started",
+          let timestamp = try? fields.decode(String.self, forKey: .timestamp),
+          timestamp.utf8.count <= 64
+        {
+          let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+          let date =
+            (try? fractional.parse(timestamp))
+            ?? (try? Date.ISO8601FormatStyle().parse(timestamp))
+          recordedAt = date.flatMap { Int(exactly: $0.timeIntervalSince1970.rounded(.down)) }
+        } else {
+          recordedAt = nil
+        }
+      }
+
       struct Payload: Decodable {
         let type: String
         let turnID: String?
+        let startedAt: Int?
         enum CodingKeys: String, CodingKey {
           case type
           case turnID = "turn_id"
+          case startedAt = "started_at"
+        }
+
+        init(from decoder: Decoder) throws {
+          let fields = try decoder.container(keyedBy: CodingKeys.self)
+          type = try fields.decode(String.self, forKey: .type)
+          let token = try fields.decodeIfPresent(String.self, forKey: .turnID)
+          turnID = token.flatMap {
+            $0.utf8.count == 36 && UUID(uuidString: $0) != nil ? $0 : nil
+          }
+          // A malformed optional timestamp cannot discard otherwise valid activity evidence.
+          startedAt = try? fields.decode(Int.self, forKey: .startedAt)
         }
       }
       var running: Bool { payload.type == "task_started" }
@@ -88,11 +126,7 @@
           ["task_started", "task_complete", "turn_aborted", "task_failed"].contains(
             event.payload.type)
         else { continue }
-        let token = event.payload.turnID.flatMap {
-          $0.utf8.count == 36 && UUID(uuidString: $0) != nil ? $0 : nil
-        }
-        let payload = Event.Payload(type: event.payload.type, turnID: token)
-        return (Event(type: event.type, ordinal: event.ordinal, payload: payload), start..<end)
+        return (event, start..<end)
       }
       return nil
     }

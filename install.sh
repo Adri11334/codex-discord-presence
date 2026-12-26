@@ -117,7 +117,7 @@ swift build -c release
 bin="$(swift build -c release --show-bin-path)/CodexPresence"
 install -m 700 "$bin" "$stage/new"
 export PRESENCE_LEGACY_BADGE="$legacy"
-echo "The card may show the model, activity, thread age and optional lifetime usage badge."
+echo "The card may show the model, active agents, longest active turn and optional lifetime usage badge."
 if (( legacy )); then echo "Keeping the previous badge default. Set showTokens to false to opt out."; fi
 "$stage/new" --status
 install -m 600 LaunchAgent.plist "$stage/new.plist"

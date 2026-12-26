@@ -189,11 +189,10 @@
           signal.time >= parentStart, !silent.contains(signal.parent),
           try activity.journal.read(id: id, path: row[6], deep: true) == nil
         else { return nil }
-        let start = SessionActivity.seconds(row[4], now: now) ?? signal.time
         return (
           row,
           SessionActivity.Active(
-            turn: nil, start: start, rosterOnly: parent.rosterOnly, turnStart: signal.time,
+            turn: nil, start: signal.time, rosterOnly: parent.rosterOnly, turnStart: signal.time,
             journalStart: false)
         )
       }

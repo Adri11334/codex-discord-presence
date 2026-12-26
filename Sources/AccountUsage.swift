@@ -112,7 +112,7 @@
           }
         }
         try next.refresh(
-          now: Int(Date().timeIntervalSince1970), elapsed: elapsed, scope: scope,
+          now: Int(Date().timeIntervalSince1970), elapsed: elapsed, scope: scope, refreshLead: 30,
           confirm: {
             let after = try request(4, "account/read", ["refreshToken": false])
             guard try Self.scope(after, root: root, key: key) == scope else {
@@ -131,6 +131,9 @@
   final class AccountMonitor {
     typealias Reader =
       @Sendable (URL, SymmetricKey, TokenCounter, Int) throws -> AccountUsage.Sample
+    private static let proofLifetime = 45
+    // Leave time for the 12-second probe and the next five-second service tick.
+    private static let visibleInterval = 25
     private let read: Reader
     private let probe = Probe<AccountUsage.Sample>()
     private var counter: TokenCounter
@@ -166,14 +169,16 @@
       if visible && visibleSince == nil { interrupt() }
       if !visible { probeVisible = false }
       var result = probe.take()
-      if visible, !probeVisible, case .success(let sample) = result {
-        // Retain the usage schedule but never promote a previous session's proof.
-        counter = sample.counter
+      if visible, !probeVisible, let previous = result {
+        // Keep the usage schedule, but let neither proof nor failures cross an interruption.
+        if case .success(let sample) = previous { counter = sample.counter }
         result = nil
         next = elapsed
       }
       let total = accept(result, elapsed: elapsed, now: now, visible: visible)
-      if elapsed >= next, visible || last == nil || counter.due(at: elapsed) {
+      let identityDue = elapsed >= next && (visible || last == nil)
+      let usageDue = last != nil && counter.due(at: elapsed)
+      if identityDue || usageDue {
         let candidate = counter
         if probe.start({ [read] in try read(root, key, candidate, elapsed) }) {
           probeVisible = visible
@@ -191,7 +196,7 @@
           counter = sample.counter
           last = sample
           retry = 60
-          next = sample.checked + (visible ? 40 : 60)
+          next = sample.checked + (visible ? Self.visibleInterval : 60)
         case .failure(TokenCounter.Failure.unsupported):
           last = nil
           next = .max
@@ -207,7 +212,7 @@
         self.last = nil
         next = elapsed
       }
-      guard visible, let last, elapsed >= last.checked, elapsed - last.checked < 45,
+      guard visible, let last, elapsed >= last.checked, elapsed - last.checked < Self.proofLifetime,
         let total = counter.verifiedTotal(for: last.scope, now: now)
       else {
         source = next == .max || counter.source == "unsupported" ? "unsupported" : "unavailable"

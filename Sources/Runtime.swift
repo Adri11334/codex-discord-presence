@@ -24,6 +24,7 @@
     private let daemonRead: (URL) throws -> DaemonStatus.Activity?
     private var daemonRetry = 0
     private var tracker = AgentTracker()
+    private var recent: (agents: [Agent], elapsed: Int, desktop: Bool, launch: Int?)?
     private let cloud: CloudReader
     private let account: AccountMonitor
     private var starts: CloudStarts?
@@ -34,14 +35,14 @@
 
     init(
       root: URL, folder: URL, settings: Settings, account: AccountMonitor? = nil,
-      cloud: CloudReader = CloudReader(),
+      cloud: CloudReader? = nil,
       daemonRead: @escaping (URL) throws -> DaemonStatus.Activity? = DaemonStatus.read
     ) throws {
       self.settings = settings
       self.root = root
       self.folder = folder
       self.account = account ?? AccountMonitor(folder: folder)
-      self.cloud = cloud
+      self.cloud = cloud ?? CloudSession.reader(detailed: settings.cloudDetails == true)
       self.daemonRead = daemonRead
       db = try CodexReader(root: root)
     }
@@ -86,6 +87,7 @@
     }
 
     func interrupt() {
+      recent = nil
       account.interrupt()
     }
 
@@ -104,7 +106,7 @@
 
     func read(elapsed: Int, preview: Bool) throws -> Preview {
       var completed = false
-      defer { if !completed && !preview { interrupt() } }
+      defer { if !completed && !preview { account.interrupt() } }
       degraded.removeAll()
       let now = Int(Date().timeIntervalSince1970)
       let applications = NSRunningApplication.runningApplications(
@@ -118,7 +120,8 @@
       let daemon = localStatus(elapsed: elapsed)
       do {
         agents = try db.sessions(
-          now: now, settings: settings, desktopLaunch: launch, daemon: daemon ?? [:])
+          now: now, settings: settings, desktopLaunch: launch, daemon: daemon ?? [:],
+          livePolling: !preview, refreshTime: { Int(Date().timeIntervalSince1970) })
         if db.partial {
           agents.removeAll()
           localFailure = "local-budget"
@@ -127,6 +130,9 @@
         // Poll the independent cloud source even while the local stores are locked or migrating.
         agents = []
         localFailure = "local-database"
+      } catch {
+        recent = nil
+        throw error
       }
       let partial = localFailure != nil
       if let localFailure { degraded.insert(localFailure) }
@@ -137,6 +143,23 @@
       let approvals = waiting.filter { $0.phase == .approval }
       let request = approvals.first ?? waiting.first
       agents.removeAll { $0.phase.waiting }
+      // Only a short, inconclusive poll can reuse local work. Never renew the timestamp
+      // from a held result, retain a badge, or include cloud agents in this snapshot.
+      var held: Int?
+      if !preview {
+        if !partial {
+          recent = agents.isEmpty ? nil : (agents, elapsed, desktop, launch)
+        } else if localFailure == "local-budget", let prior = recent,
+          prior.desktop == desktop, prior.launch == launch,
+          daemon?.values.contains(where: { $0.waiting }) != true,
+          elapsed >= prior.elapsed, elapsed - prior.elapsed <= 15
+        {
+          agents = prior.agents
+          held = elapsed - prior.elapsed
+        } else {
+          recent = nil
+        }
+      }
       let local = agents.count
       let children = agents.filter(\.child).count
       var overview: CloudActivity? = settings.cloud == true ? nil : CloudActivity()
@@ -152,17 +175,25 @@
         }
       }
       if overview?.partial == true { degraded.insert("cloud-partial") }
-      let keys = overview?.working
-      let report = keys.map { String($0.count) } ?? "unavailable"
-      let dates = cloudDates(keys: keys, now: now, elapsed: elapsed, preview: preview)
-      agents += dates.map { Agent.cloud(start: $0, updated: now) }
+      let report = overview.map { String($0.count) } ?? "unavailable"
+      if let turns = overview?.turns {
+        agents += turns.map {
+          Agent.cloud(
+            start: $0.start, updated: $0.updated, child: $0.child,
+            model: $0.model, effort: $0.effort)
+        }
+      } else {
+        let dates = cloudDates(
+          keys: overview?.working, now: now, elapsed: elapsed, preview: preview)
+        agents += dates.map { Agent.cloud(start: $0, updated: now) }
+      }
       let resting = RestingState(
         overview: overview,
         degraded: partial || degraded.contains("cloud-offline")
           || db.unavailable.contains("sqlite/codex.db"), local: request?.phase)
       let policy = settings.forDesktop(running: desktop, hasWork: !agents.isEmpty)
       let base =
-        partial && agents.isEmpty
+        partial && agents.isEmpty && (preview || localFailure != "local-budget")
         ? nil
         : tracker.update(
           agents, settings: policy, now: now, total: 0, elapsed: elapsed, resting: resting,
@@ -182,9 +213,16 @@
           if account.cacheDegraded { degraded.insert("account-cache") }
         }
       }
-      let card = base.map {
-        Presence(
-          details: $0.details, model: $0.model, start: $0.start, tokens: total, type: $0.type)
+      let lowerBound =
+        overview == nil || overview?.partial == true || (partial && overview?.turns != nil)
+        || (overview?.grouped == true && (overview?.count ?? 0) > 0)
+      let card = base.map { current in
+        let details =
+          lowerBound && agents.count > 1
+          ? "Orchestrating \(agents.count)+ agents" : current.details
+        return Presence(
+          details: details, model: current.model, start: current.start, tokens: total,
+          type: current.type)
       }
       let health = degraded.isEmpty ? "" : " degraded=" + degraded.sorted().joined(separator: ",")
       let working = !agents.isEmpty
@@ -194,12 +232,14 @@
         ? "localWaiting=unknown"
         : "localWaiting=\(waiting.count) localApprovals=\(approvals.count) localUnverified=\(unverified)"
       let localReport =
-        partial
+        partial && held == nil
         ? "local=unavailable roots=unavailable children=unavailable"
         : "local=\(local) roots=\(local - children) children=\(children)"
       let summary =
         (localFailure.map { "partial \($0) " } ?? "")
         + "desktop=\(desktop) active=\(agents.count) \(localReport) cloud=\(report) "
+        + (held.map { "localHeldSeconds=\($0) " } ?? "")
+        + (!preview && cloud.degraded ? "cloudFailure=\(cloud.failure) " : "")
         + "activity=\(state) \(flags) source=\(source)"
         + Self.cloudSummary(overview, enabled: settings.cloud == true) + health
       completed = !partial
@@ -208,11 +248,15 @@
 
     static func cloudSummary(_ sample: CloudActivity?, enabled: Bool) -> String {
       guard enabled else { return "" }
-      let children = " cloudChildren=unknown"
-      guard let sample else { return children }
+      guard let sample else { return " cloudChildren=unknown" }
+      let count = sample.turns.map { String($0.filter(\.child).count) } ?? "unknown"
+      let children = " cloudChildren=\(count)"
       return children + " cloudWaiting=\(sample.waiting) cloudErrors=\(sample.errors)"
         + " cloudReady=\(sample.ready) cloudInactive=\(sample.inactive)"
         + " cloudUnknown=\(sample.unknown + sample.incomplete)"
+        + (sample.turns == nil ? " cloudView=groups" : " cloudView=turns")
+        + (sample.issue.map { " cloudIssue=\($0)" } ?? "")
+        + (sample.requests > 0 ? " cloudReads=\(sample.requests) cloudKB=\(sample.downloadKB)" : "")
     }
   }
 #endif
